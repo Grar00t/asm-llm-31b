@@ -70,6 +70,7 @@ expect_rc 74 "max-tokens-and-bench-loader" "$BIN" --weights "$TMP" --layers 60 -
 expect_rc 74 "low-mem-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --low-mem --tokens 2,100
 expect_rc 74 "topk-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --top-k 16 --low-mem --tokens 2
 expect_rc 74 "threads-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --threads 4 --tokens 2
+expect_rc 74 "threads-auto-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --threads auto --tokens 2
 
 # 5. Safetensors shard loader negative controls (rc=74)
 expect_rc 74 "missing-shard" "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 --tokens 2
@@ -308,4 +309,12 @@ if [ -z "$rss_kb" ] || [ "$rss_kb" -le 0 ] || [ -z "$cold_us" ]; then
     exit 1
 fi
 
-printf 'CLI_LOADER_CHECKS=PASS cases=66 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$cold_us" "$rss_kb"
+# 15. Verify --threads auto detects online CPUs in 1..64
+auto_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --threads auto --bench)"
+auto_t="$(printf '%s\n' "$auto_out" | sed -n 's/.*threads=\([0-9][0-9]*\).*/\1/p')"
+if [ -z "$auto_t" ] || [ "$auto_t" -lt 1 ] || [ "$auto_t" -gt 64 ]; then
+    printf 'FAIL threads=auto invalid: [%s]\n' "$auto_t" >&2
+    exit 1
+fi
+
+printf 'CLI_LOADER_CHECKS=PASS cases=68 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"

@@ -2,9 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--out file]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
 #
 # Exit codes:
 #   0  = success
@@ -40,6 +40,7 @@
 .equ SYS_EXIT,      60
 .equ SYS_GETRUSAGE, 98
 .equ SYS_FUTEX,     202
+.equ SYS_SCHED_GAFF,204
 .equ SYS_CLOCK_GET, 228
 .equ SYS_EXIT_GRP,  231
 .equ SYS_GETRANDOM, 318
@@ -118,6 +119,7 @@ opt_seed:     .asciz "--seed"
 opt_vocab:    .asciz "--vocab"
 opt_logitsin: .asciz "--logits-in"
 opt_threads:  .asciz "--threads"
+val_auto:     .asciz "auto"
 opt_lowmem:   .asciz "--low-mem"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
@@ -127,7 +129,7 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
@@ -181,6 +183,7 @@ path1:      .skip PATH_CAP
 path2:      .skip PATH_CAP
 statb:      .skip 144
 rusage_buf: .skip 144
+cpu_mask:   .skip 128
 isa_flags:  .skip 8
 numbuf:     .skip 24
 ntok:       .skip 8
@@ -545,6 +548,11 @@ _start:
     cmp r14, r12
     jae arg_fail
     mov rdi, [r13+r14*8]
+    lea rsi, [rip+val_auto]
+    call streq
+    test eax, eax
+    jnz .Lopt_threads_auto
+    mov rdi, [r13+r14*8]
     call parse_u32
     test edx, edx
     jz arg_fail
@@ -552,6 +560,11 @@ _start:
     jz arg_fail
     cmp eax, MAX_THREADS
     ja arg_fail
+    mov [rip+nthreads], rax
+    inc r14
+    jmp .Larg_loop
+.Lopt_threads_auto:
+    call detect_online_cpus
     mov [rip+nthreads], rax
     inc r14
     jmp .Larg_loop
@@ -1739,6 +1752,46 @@ emit_output:
     pop rbx
     ret
 
+# detect_online_cpus() -> rax in 1..MAX_THREADS via sys_sched_getaffinity (syscall 204)
+detect_online_cpus:
+    mov eax, SYS_SCHED_GAFF
+    xor edi, edi                    # pid = 0 (current thread)
+    mov esi, 128
+    lea rdx, [rip+cpu_mask]
+    syscall
+    test rax, rax
+    jle .Ldoc_one
+    mov rcx, rax                    # bytes returned
+    lea rsi, [rip+cpu_mask]
+    xor eax, eax                    # bit count
+    xor r8d, r8d                    # byte index
+.Ldoc_byte:
+    cmp r8, rcx
+    jae .Ldoc_clamp
+    movzx edx, byte ptr [rsi+r8]
+.Ldoc_bit:
+    test edx, edx
+    jz .Ldoc_next
+    mov r9d, edx
+    dec r9d
+    and edx, r9d                    # clear lowest set bit
+    inc rax
+    jmp .Ldoc_bit
+.Ldoc_next:
+    inc r8
+    jmp .Ldoc_byte
+.Ldoc_clamp:
+    test rax, rax
+    jz .Ldoc_one
+    cmp rax, MAX_THREADS
+    jbe .Ldoc_ret
+    mov eax, MAX_THREADS
+.Ldoc_ret:
+    ret
+.Ldoc_one:
+    mov eax, 1
+    ret
+
 # detect_isa(): pure scalar CPUID (leaf 0, leaf 1, leaf 7 subleaf 0) + XGETBV(0)
 # Sets isa_flags bits: 0=AVX, 1=AVX2, 2=FMA, 3=F16C, 4=OS_YMM
 detect_isa:
@@ -2135,6 +2188,7 @@ bf16_to_f32:
     vpbroadcastd ymm2, dword ptr [rip+i_exp_mask]
     vpxor ymm4, ymm4, ymm4
 .Lbf16:
+    prefetcht0 [rsi+256]
     vpmovzxwd ymm0, [rsi]
     vpslld ymm0, ymm0, 16
     vpand ymm3, ymm0, ymm2
@@ -2161,6 +2215,8 @@ dot:
     vxorps ymm2, ymm2, ymm2
     vxorps ymm3, ymm3, ymm3
 .Ldot:
+    prefetcht0 [rsi+256]
+    prefetcht0 [rdi+256]
     vmovups ymm4, [rsi]
     vfmadd231ps ymm0, ymm4, [rdi]
     vmovups ymm4, [rsi+32]
