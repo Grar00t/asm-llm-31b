@@ -7,3 +7,4 @@ tests/test_x87_pow2
 *.o
 *.f32
 *.u32
+*.g4v

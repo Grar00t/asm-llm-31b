@@ -56,6 +56,8 @@ expect_rc 64 "topk-alpha" "$BIN" --weights "$TMP" --top-k abc --tokens 2
 expect_rc 64 "threads-0" "$BIN" --weights "$TMP" --threads 0 --tokens 2
 expect_rc 64 "threads-65" "$BIN" --weights "$TMP" --threads 65 --tokens 2
 expect_rc 64 "threads-alpha" "$BIN" --weights "$TMP" --threads abc --tokens 2
+expect_rc 64 "stop-id-oob" "$BIN" --weights "$TMP" --stop-id 262144 --tokens 2
+expect_rc 64 "stop-id-alpha" "$BIN" --weights "$TMP" --stop-id abc --tokens 2
 expect_rc 64 "seed-alpha" "$BIN" --weights "$TMP" --seed notnum --tokens 2
 
 # 3. Token validation (rc=65)
@@ -317,4 +319,17 @@ if [ -z "$auto_t" ] || [ "$auto_t" -lt 1 ] || [ "$auto_t" -gt 64 ]; then
     exit 1
 fi
 
-printf 'CLI_LOADER_CHECKS=PASS cases=68 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
+# 16. Verify --stop-id terminates generation immediately on matching token
+stop_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 8 --stop-id 7)"
+if [ -n "$stop_out" ]; then
+    printf 'FAIL stop-id=7 should emit empty output, got: [%s]\n' "$stop_out" >&2
+    exit 1
+fi
+nostop_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 2 --stop-id 106)"
+want_2="$(printf 'next_token_id=7\nnext_token_id=7')"
+if [ "$nostop_out" != "$want_2" ]; then
+    printf 'FAIL stop-id=106 altered non-matching output: [%s]\n' "$nostop_out" >&2
+    exit 1
+fi
+
+printf 'CLI_LOADER_CHECKS=PASS cases=72 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"

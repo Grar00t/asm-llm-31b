@@ -1,4 +1,4 @@
-.PHONY: all test verify clean
+.PHONY: all test verify xray clean
 
 CC ?= cc
 
@@ -42,6 +42,15 @@ verify:
 		echo "FAIL non-reproducible build: $$sha1 != $$sha2" >&2; exit 1; \
 	fi; \
 	printf "REPRODUCIBLE_ELF=PASS sha256=%s bytes=%s ldd=not_a_dynamic_executable\n" "$$sha1" "$$(wc -c < build/g4-run)"
+
+xray: build/g4-run
+	@./build/g4-run --info
+	@printf '\n--- ldd ./build/g4-run ---\n'
+	@ldd ./build/g4-run 2>&1 || true
+	@printf '\n--- ELF program headers (readelf -l) ---\n'
+	@readelf -l ./build/g4-run | sed -n '/Program Headers:/,/^$$/p'
+	@printf '\n--- Hot AVX2/FMA kernel disassembly (bf16_to_f32 + dot) ---\n'
+	@objdump -d -M intel ./build/g4-run | awk '/<(bf16_to_f32|dot)>:/,/^$$/'
 
 clean:
 	$(MAKE) -C g4_layer0 clean

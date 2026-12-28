@@ -2,9 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --logits-in <file> [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
 #
 # Exit codes:
 #   0  = success
@@ -113,6 +113,7 @@ opt_shard2:   .asciz "--shard2"
 opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
 opt_maxtok:   .asciz "--max-tokens"
+opt_stopid:   .asciz "--stop-id"
 opt_temp:     .asciz "--temp"
 opt_topk:     .asciz "--top-k"
 opt_seed:     .asciz "--seed"
@@ -129,7 +130,7 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
@@ -189,6 +190,7 @@ numbuf:     .skip 24
 ntok:       .skip 8
 nlayers:    .skip 8
 max_tokens: .skip 8
+stop_id:    .skip 8
 bench_mode: .skip 8
 gen_step:   .skip 8
 out_fd:     .skip 8
@@ -253,6 +255,7 @@ _start:
     mov [rip+start_ns], rax
     mov qword ptr [rip+nlayers], 60
     mov qword ptr [rip+max_tokens], 1
+    mov qword ptr [rip+stop_id], -1
     mov qword ptr [rip+top_k], TOPK
     mov qword ptr [rip+nthreads], 1
     mov qword ptr [rip+out_fd], -1
@@ -335,6 +338,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_maxtok
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_stopid]
+    call streq
+    test eax, eax
+    jnz .Lopt_stopid
 
     mov rdi, rbx
     lea rsi, [rip+opt_temp]
@@ -476,6 +485,20 @@ _start:
     cmp eax, MAX_GEN_CAP
     ja arg_fail
     mov [rip+max_tokens], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_stopid:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    cmp eax, VOCAB
+    jae arg_fail
+    mov [rip+stop_id], rax
     inc r14
     jmp .Larg_loop
 
@@ -858,6 +881,10 @@ _start:
     mov rcx, VOCAB
     call select_token_from_logits   # -> r13 = chosen token id
 
+    # Stop immediately on --stop-id (e.g. 1=<eos>, 106=<turn|>) without emitting stop token
+    cmp r13, [rip+stop_id]
+    je .Lgen_close
+
     # Emit decoded UTF-8 token via --vocab if loaded, else next_token_id=<id>\n
     mov rax, r13
     call emit_token_output
@@ -1075,6 +1102,8 @@ run_logits_only:
 .Llo_loop:
     mov rcx, [rip+logits_cnt]
     call select_token_from_logits   # -> r13
+    cmp r13, [rip+stop_id]
+    je .Lgen_close
     mov rax, r13
     call emit_token_output
     mov rdi, [rip+out_fd]
