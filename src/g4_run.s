@@ -1,0 +1,1451 @@
+# g4_run.s: Standalone zero-dependency x86-64 static ELF CLI runner for 60-layer
+# 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
+#
+# Usage:
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--out file] [--quiet]
+#
+# Exit codes:
+#   0  = success
+#   64 = invalid CLI arguments / usage
+#   65 = invalid token input (count not in 1..32, bad syntax, or id >= 262144)
+#   74 = shard I/O error, non-regular file, malformed safetensors header, or truncated tensor bounds
+.intel_syntax noprefix
+.include "g4_table.s"
+
+.equ H,             5376
+.equ FF,            21504
+.equ TMAX,          32
+.equ VOCAB,         262144
+.equ QMAX,          16384           # 32 heads x 512
+.equ KVMAX,         4096            # 16 x 256 or 4 x 512
+.equ REC,           160             # layer_table record bytes (20 qwords)
+.equ LOW60,         0x0fffffffffffffff
+.equ EMBED_END,     EMBED_ENC + (VOCAB * H * 2)
+.equ S1_HEADER_LEN, 136896
+.equ S2_HEADER_LEN, 23584
+.equ PATH_CAP,      4096
+.equ STAT_MODE_OFF, 24
+.equ STAT_SIZE_OFF, 48
+.equ S_IFMT,        0xF000
+.equ S_IFREG,       0x8000
+.equ O_WR_CREATE,   0x241           # O_WRONLY | O_CREAT | O_TRUNC
+.equ MODE_0644,     0x1A4
+
+.macro SAY fd, m
+    mov edi, \fd
+    lea rsi, [rip+\m]
+    mov edx, \m\()_len
+    call write_fd
+.endm
+.macro LOG m
+    cmp qword ptr [rip+quiet], 0
+    jne 99f
+    SAY 2, \m
+99:
+.endm
+.macro MSG name, text
+\name: .ascii "\text"
+.equ \name\()_len, . - \name
+.endm
+.macro FIELD reg, idx
+    mov rax, [r12+\idx*8]
+    call decode
+    mov \reg, rax
+.endm
+
+.section .rodata
+.balign 8
+k_gelu_c:   .double 0.7978845608028654
+k_gelu_a:   .double 0.044715
+k_half:     .double 0.5
+k_two:      .double 2.0
+k_cap:      .double 30.0
+f_one:      .float 1.0
+f_eps:      .float 0.000001
+f_embscale: .float 73.32121111929359      # sqrt(5376)
+i_4:        .long 4
+i_6:        .long 6
+i_exp_mask: .long 0x7F800000
+
+opt_help1:    .asciz "-h"
+opt_help2:    .asciz "--help"
+opt_weights:  .asciz "--weights"
+opt_shard1:   .asciz "--shard1"
+opt_shard2:   .asciz "--shard2"
+opt_layers:   .asciz "--layers"
+opt_tokens:   .asciz "--tokens"
+opt_out:      .asciz "--out"
+opt_quiet1:   .asciz "-q"
+opt_quiet2:   .asciz "--quiet"
+sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
+sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
+
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2]) [--layers 1..60] [--tokens ID,...] [--out FILE] [--quiet]\n"
+MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
+MSG m_io,     "error: cannot open/map shard or write output\n"
+MSG m_badfmt, "error: invalid or truncated safetensors shard (failed magic/header/bounds check)\n"
+MSG m_tok,    "error: need 1..32 token ids in 0..262143 (via --tokens or uint32 LE stdin)\n"
+MSG m_embed,  "embedding    262144 x 5376\n"
+MSG m_layer,  "layer "
+MSG m_slide,  "  sliding  hd=256 kv=16\n"
+MSG m_full,   "  full     hd=512 kv=4 k=v\n"
+MSG m_head,   "final norm + tied head (262144 x 5376, softcap 30)\n"
+MSG m_next,   "next_token_id="
+MSG m_nl,     "\n"
+
+.section .bss
+.balign 64
+x:          .skip TMAX*H*4
+hbuf:       .skip TMAX*H*4
+tbuf:       .skip TMAX*H*4
+q:          .skip TMAX*QMAX*4
+k:          .skip TMAX*KVMAX*4
+v:          .skip TMAX*KVMAX*4
+att:        .skip TMAX*QMAX*4
+g:          .skip TMAX*FF*4
+u:          .skip TMAX*FF*4
+row:        .skip FF*4
+wvec:       .skip H*4
+logits:     .skip VOCAB*4
+cosS:       .skip TMAX*128*4
+sinS:       .skip TMAX*128*4
+cosF:       .skip TMAX*256*4
+sinF:       .skip TMAX*256*4
+invf:       .skip 256*4
+scores:     .skip TMAX*4
+tokens:     .skip TMAX*4+4
+path1:      .skip PATH_CAP
+path2:      .skip PATH_CAP
+statb:      .skip 144
+numbuf:     .skip 24
+ntok:       .skip 8
+nlayers:    .skip 8
+quiet:      .skip 8
+p_shard1:   .skip 8
+p_shard2:   .skip 8
+p_tokens:   .skip 8
+p_out:      .skip 8
+need_s1:    .skip 8
+need_s2:    .skip 8
+base:       .skip 16
+size:       .skip 16
+scratch:    .skip 16
+c_hd:       .skip 8
+c_nkvh:     .skip 8
+c_nq:       .skip 8
+c_nkv:      .skip 8
+c_gsh:      .skip 8
+c_half:     .skip 8
+c_cos:      .skip 8
+c_sin:      .skip 8
+
+.text
+.global _start
+_start:
+    mov qword ptr [rip+nlayers], 60
+    mov r12, [rsp]                  # r12 = argc
+    lea r13, [rsp+8]                # r13 = argv
+    mov r14d, 1                     # i = 1
+    cmp r12, 1
+    je arg_fail
+
+.Larg_loop:
+    cmp r14, r12
+    jae .Larg_done
+    mov rbx, [r13+r14*8]            # argv[i]
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_help1]
+    call streq
+    test eax, eax
+    jnz show_help
+    mov rdi, rbx
+    lea rsi, [rip+opt_help2]
+    call streq
+    test eax, eax
+    jnz show_help
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_quiet1]
+    call streq
+    test eax, eax
+    jnz .Lset_quiet
+    mov rdi, rbx
+    lea rsi, [rip+opt_quiet2]
+    call streq
+    test eax, eax
+    jnz .Lset_quiet
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_weights]
+    call streq
+    test eax, eax
+    jnz .Lopt_weights
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_shard1]
+    call streq
+    test eax, eax
+    jnz .Lopt_shard1
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_shard2]
+    call streq
+    test eax, eax
+    jnz .Lopt_shard2
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_layers]
+    call streq
+    test eax, eax
+    jnz .Lopt_layers
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_tokens]
+    call streq
+    test eax, eax
+    jnz .Lopt_tokens
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_out]
+    call streq
+    test eax, eax
+    jnz .Lopt_out
+
+    jmp arg_fail
+
+.Lset_quiet:
+    mov qword ptr [rip+quiet], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_weights:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    lea rsi, [rip+sfx_s1]
+    lea rdx, [rip+path1]
+    call join_dir_suffix
+    test eax, eax
+    jz arg_fail
+    mov rdi, [r13+r14*8]
+    lea rsi, [rip+sfx_s2]
+    lea rdx, [rip+path2]
+    call join_dir_suffix
+    test eax, eax
+    jz arg_fail
+    lea rax, [rip+path1]
+    mov [rip+p_shard1], rax
+    lea rax, [rip+path2]
+    mov [rip+p_shard2], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_shard1:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_shard1], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_shard2:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_shard2], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_layers:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    test eax, eax
+    jz arg_fail
+    cmp eax, 60
+    ja arg_fail
+    mov [rip+nlayers], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_tokens:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_tokens], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_out:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_out], rax
+    inc r14
+    jmp .Larg_loop
+
+.Larg_done:
+    cmp qword ptr [rip+p_shard1], 0
+    je arg_fail
+
+    # Parse tokens early (either --tokens CSV or uint32 LE stdin)
+    mov rdi, [rip+p_tokens]
+    test rdi, rdi
+    jz .Lread_stdin_tokens
+    call parse_tokens_csv
+    jmp .Ltokens_ready
+
+.Lread_stdin_tokens:
+    xor ebx, ebx
+.Lrd_tok:
+    xor eax, eax                    # read(0, tokens + ebx, TMAX*4+4 - ebx)
+    xor edi, edi
+    lea rsi, [rip+tokens]
+    add rsi, rbx
+    mov edx, TMAX*4+4
+    sub edx, ebx
+    jz bad_tokens
+    syscall
+    cmp rax, -4
+    je .Lrd_tok
+    test rax, rax
+    js bad_tokens
+    jz .Lrd_tok_done
+    add rbx, rax
+    jmp .Lrd_tok
+.Lrd_tok_done:
+    test ebx, 3
+    jnz bad_tokens
+    shr ebx, 2
+    jz bad_tokens
+    cmp ebx, TMAX
+    ja bad_tokens
+    mov [rip+ntok], rbx
+    xor ecx, ecx
+.Lchk_tok:
+    lea rax, [rip+tokens]
+    cmp dword ptr [rax+rcx*4], VOCAB
+    jae bad_tokens
+    inc ecx
+    cmp rcx, [rip+ntok]
+    jb .Lchk_tok
+
+.Ltokens_ready:
+    # Pre-compute exact required byte extents for layers 0..nlayers-1
+    movabs rax, EMBED_END
+    mov [rip+need_s1], rax
+    mov qword ptr [rip+need_s2], 0
+    xor r15d, r15d
+.Lscan_ext:
+    imul r12, r15, REC
+    lea rax, [rip+layer_table]
+    add r12, rax
+    mov rax, [r12+15*8]
+    cmp rax, [rip+need_s1]
+    jbe .Lscan_s2
+    mov [rip+need_s1], rax
+.Lscan_s2:
+    mov rax, [r12+16*8]
+    cmp rax, [rip+need_s2]
+    jbe .Lscan_next
+    mov [rip+need_s2], rax
+.Lscan_next:
+    inc r15
+    cmp r15, [rip+nlayers]
+    jb .Lscan_ext
+    cmp qword ptr [rip+nlayers], 60
+    jne .Lmap_shards
+    movabs rax, FINAL_NEED_END
+    cmp rax, [rip+need_s1]
+    jbe .Lmap_shards
+    mov [rip+need_s1], rax
+
+.Lmap_shards:
+    mov rdi, [rip+p_shard1]
+    xor esi, esi                    # shard idx 0
+    mov edx, S1_HEADER_LEN
+    mov rcx, [rip+need_s1]
+    call map_and_validate_shard
+
+    mov rdi, [rip+p_shard2]
+    cmp qword ptr [rip+need_s2], 0
+    jne .Lneed_s2_map
+    test rdi, rdi
+    jz .Lshards_ok
+.Lneed_s2_map:
+    test rdi, rdi
+    jz arg_fail
+    mov esi, 1                      # shard idx 1
+    mov edx, S2_HEADER_LEN
+    mov rcx, [rip+need_s2]
+    call map_and_validate_shard
+
+.Lshards_ok:
+    # ---- embeddings ----
+    LOG m_embed
+    xor r13d, r13d
+.Lemb:
+    lea rax, [rip+tokens]
+    mov eax, [rax+r13*4]
+    imul rax, rax, H*2
+    mov r14, rax
+    movabs rax, EMBED_ENC
+    call decode
+    lea rsi, [rax+r14]
+    imul rdi, r13, H*4
+    lea rcx, [rip+x]
+    add rdi, rcx
+    mov ecx, H
+    call bf16_to_f32
+    imul rdi, r13, H*4
+    lea rcx, [rip+x]
+    add rdi, rcx
+    vbroadcastss ymm1, [rip+f_embscale]
+    mov ecx, H
+    call scale_vec
+    inc r13
+    cmp r13, [rip+ntok]
+    jb .Lemb
+    call rope_tables
+
+    # ---- static 60-layer dispatch loop ----
+    xor r15d, r15d
+.Llayer_loop:
+    imul r12, r15, REC
+    lea rax, [rip+layer_table]
+    add r12, rax
+    call layer
+    inc r15
+    cmp r15, [rip+nlayers]
+    jb .Llayer_loop
+
+    cmp qword ptr [rip+nlayers], 60
+    je .Lhead
+
+    # Partial run (< 60 layers): write hidden state [ntok][H] to --out or stdout
+    lea rsi, [rip+x]
+    imul rdx, [rip+ntok], H*4
+    call emit_output
+    xor edi, edi
+    jmp exit
+
+.Lhead:
+    LOG m_head
+    imul rsi, [rip+ntok], H*4
+    sub rsi, H*4
+    lea rax, [rip+x]
+    add rsi, rax
+    lea rdi, [rip+hbuf]
+    movabs rax, FINAL_NORM_ENC
+    call decode
+    mov rdx, rax
+    mov ecx, H
+    mov r8d, 1
+    call rmsnorm_rows
+    movabs rax, EMBED_ENC
+    call decode
+    mov r12, rax
+    xor ebx, ebx
+    xor r13d, r13d
+.Lhead_v:
+    mov rsi, r12
+    lea rdi, [rip+row]
+    mov ecx, H
+    call bf16_to_f32
+    lea rsi, [rip+row]
+    lea rdi, [rip+hbuf]
+    mov ecx, H
+    call dot
+    vmovss [rip+scratch], xmm0      # 30 * tanh(logit / 30)
+    fld dword ptr [rip+scratch]
+    fdiv qword ptr [rip+k_cap]
+    fadd st(0), st(0)
+    call x87_exp
+    fld1
+    faddp
+    fld qword ptr [rip+k_two]
+    fdiv st(0), st(1)
+    fstp st(1)
+    fld1
+    fsub st(0), st(1)
+    fstp st(1)
+    fmul qword ptr [rip+k_cap]
+    lea rax, [rip+logits]
+    fstp dword ptr [rax+rbx*4]
+    vmovss xmm0, [rax+rbx*4]
+    vucomiss xmm0, [rax+r13*4]
+    jbe .Lhead_next
+    mov r13, rbx
+.Lhead_next:
+    add r12, H*2
+    inc rbx
+    cmp rbx, VOCAB
+    jb .Lhead_v
+
+    # Always report argmax token id to stdout
+    SAY 1, m_next
+    mov edi, 1
+    mov rax, r13
+    call write_num_fd
+    SAY 1, m_nl
+
+    # Optionally save full logits to --out file
+    cmp qword ptr [rip+p_out], 0
+    je .Ldone_ok
+    lea rsi, [rip+logits]
+    mov edx, VOCAB*4
+    call emit_output
+.Ldone_ok:
+    xor edi, edi
+    jmp exit
+
+show_help:
+    SAY 1, m_usage
+    xor edi, edi
+    jmp exit
+arg_fail:
+    SAY 2, m_argerr
+    SAY 2, m_usage
+    mov edi, 64
+    jmp exit
+bad_tokens:
+    SAY 2, m_tok
+    mov edi, 65
+    jmp exit
+bad_format:
+    SAY 2, m_badfmt
+    mov edi, 74
+    jmp exit
+io_fail:
+    SAY 2, m_io
+    mov edi, 74
+exit:
+    mov eax, 60
+    syscall
+
+# ---- strict weight-file loader: sys_open + sys_fstat + sys_mmap + safetensors header check ----
+# map_and_validate_shard(rdi=path, esi=idx 0|1, edx=expected_hdr_len, rcx=min_bytes)
+map_and_validate_shard:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d, esi                   # shard index
+    mov r13d, edx                   # expected header_len
+    mov r14, rcx                    # required min_bytes
+
+    mov eax, 2                      # open(path, O_RDONLY, 0)
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js io_fail
+    mov rbx, rax                    # fd
+
+    mov eax, 5                      # fstat(fd, &statb)
+    mov rdi, rbx
+    lea rsi, [rip+statb]
+    syscall
+    test rax, rax
+    jnz .Lmap_close_io
+
+    # Must be a regular file
+    mov eax, dword ptr [rip+statb+STAT_MODE_OFF]
+    and eax, S_IFMT
+    cmp eax, S_IFREG
+    jne .Lmap_close_bad
+
+    # Must be >= 16 bytes and >= required min_bytes
+    mov r15, [rip+statb+STAT_SIZE_OFF]
+    cmp r15, 16
+    jb .Lmap_close_bad
+    cmp r15, r14
+    jb .Lmap_close_bad
+
+    # mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    mov eax, 9
+    xor edi, edi
+    mov rsi, r15
+    mov edx, 1
+    mov r10d, 2
+    mov r8, rbx
+    xor r9d, r9d
+    syscall
+    cmp rax, -4096
+    ja .Lmap_close_io
+
+    # Close fd immediately after mmap
+    push rax
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+    pop rax
+
+    # Validate safetensors header_len == expected, 8 + header_len <= size, JSON '{' ... '}'
+    mov rdx, [rax]
+    cmp rdx, r13
+    jne bad_format
+    lea rcx, [rdx+8]
+    cmp rcx, r15
+    ja bad_format
+    cmp byte ptr [rax+8], '{'
+    jne bad_format
+    dec rcx                         # last byte index of header JSON
+.Ltrim_sp:
+    cmp rcx, 8
+    jbe bad_format
+    cmp byte ptr [rax+rcx], ' '
+    jne .Lchk_rbrace
+    dec rcx
+    jmp .Ltrim_sp
+.Lchk_rbrace:
+    cmp byte ptr [rax+rcx], '}'
+    jne bad_format
+
+    lea rdx, [rip+base]
+    mov [rdx+r12*8], rax
+    lea rdx, [rip+size]
+    mov [rdx+r12*8], r15
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.Lmap_close_io:
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+    jmp io_fail
+.Lmap_close_bad:
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+    jmp bad_format
+
+# ---- CLI and I/O helpers ----
+# streq(rdi=a, rsi=b) -> eax (1 if equal, 0 else)
+streq:
+    xor ecx, ecx
+.Lse_loop:
+    movzx eax, byte ptr [rdi+rcx]
+    movzx edx, byte ptr [rsi+rcx]
+    cmp eax, edx
+    jne .Lse_no
+    test eax, eax
+    jz .Lse_yes
+    inc ecx
+    jmp .Lse_loop
+.Lse_yes:
+    mov eax, 1
+    ret
+.Lse_no:
+    xor eax, eax
+    ret
+
+# join_dir_suffix(rdi=dir, rsi=suffix_starting_with_slash, rdx=dst) -> eax (1 ok, 0 fail)
+join_dir_suffix:
+    xor ecx, ecx
+.Lj_dir:
+    mov al, [rdi+rcx]
+    test al, al
+    jz .Lj_strip
+    cmp ecx, PATH_CAP - 64
+    jae .Lj_fail
+    mov [rdx+rcx], al
+    inc ecx
+    jmp .Lj_dir
+.Lj_strip:
+    test ecx, ecx
+    jz .Lj_fail
+.Lj_strip_loop:
+    cmp ecx, 1
+    jbe .Lj_copy_sfx
+    cmp byte ptr [rdx+rcx-1], '/'
+    jne .Lj_copy_sfx
+    dec ecx
+    jmp .Lj_strip_loop
+.Lj_copy_sfx:
+    xor r8d, r8d
+.Lj_sfx:
+    mov al, [rsi+r8]
+    cmp ecx, PATH_CAP - 1
+    jae .Lj_fail
+    mov [rdx+rcx], al
+    test al, al
+    jz .Lj_ok
+    inc ecx
+    inc r8d
+    jmp .Lj_sfx
+.Lj_ok:
+    mov eax, 1
+    ret
+.Lj_fail:
+    xor eax, eax
+    ret
+
+# parse_u32(rdi=str) -> rax=val, edx=1 ok / 0 fail
+parse_u32:
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    movzx r8d, byte ptr [rdi]
+    test r8d, r8d
+    jz .Lp32_ret
+.Lp32_loop:
+    movzx r8d, byte ptr [rdi+rcx]
+    test r8d, r8d
+    jz .Lp32_ok
+    sub r8d, '0'
+    cmp r8d, 9
+    ja .Lp32_ret
+    cmp ecx, 9
+    jae .Lp32_ret
+    imul rax, rax, 10
+    add rax, r8
+    inc ecx
+    jmp .Lp32_loop
+.Lp32_ok:
+    mov edx, 1
+.Lp32_ret:
+    ret
+
+# parse_tokens_csv(rdi=str): fills tokens[] and ntok, jumps to bad_tokens on error
+parse_tokens_csv:
+    xor r8d, r8d                    # count
+    cmp byte ptr [rdi], 0
+    je bad_tokens
+.Lcsv_tok:
+    cmp r8d, TMAX
+    jae bad_tokens
+    xor eax, eax
+    xor ecx, ecx
+.Lcsv_dig:
+    movzx edx, byte ptr [rdi]
+    test edx, edx
+    jz .Lcsv_end_tok
+    cmp edx, ','
+    je .Lcsv_end_tok
+    sub edx, '0'
+    cmp edx, 9
+    ja bad_tokens
+    cmp ecx, 9
+    jae bad_tokens
+    imul eax, eax, 10
+    add eax, edx
+    inc rdi
+    inc ecx
+    jmp .Lcsv_dig
+.Lcsv_end_tok:
+    test ecx, ecx
+    jz bad_tokens
+    cmp eax, VOCAB
+    jae bad_tokens
+    lea r9, [rip+tokens]
+    mov [r9+r8*4], eax
+    inc r8d
+    cmp byte ptr [rdi], 0
+    je .Lcsv_done
+    inc rdi                         # skip ','
+    cmp byte ptr [rdi], 0
+    je bad_tokens                   # reject trailing comma
+    jmp .Lcsv_tok
+.Lcsv_done:
+    mov [rip+ntok], r8
+    ret
+
+# emit_output(rsi=buf, rdx=bytes): writes to --out file if set, else stdout
+emit_output:
+    push rbx
+    push rsi
+    push rdx
+    mov rdi, [rip+p_out]
+    test rdi, rdi
+    jz .Leo_stdout
+    mov eax, 2                      # open(p_out, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    mov esi, O_WR_CREATE
+    mov edx, MODE_0644
+    syscall
+    test rax, rax
+    js io_fail
+    mov rbx, rax
+    pop rdx
+    pop rsi
+    mov edi, ebx
+    call write_fd
+    mov eax, 3                      # close(fd)
+    mov edi, ebx
+    syscall
+    pop rbx
+    ret
+.Leo_stdout:
+    pop rdx
+    pop rsi
+    mov edi, 1
+    call write_fd
+    pop rbx
+    ret
+
+# write_fd(edi=fd, rsi=buf, rdx=bytes)
+write_fd:
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je write_fd
+    test rax, rax
+    jle io_fail
+    add rsi, rax
+    sub rdx, rax
+    jnz write_fd
+    ret
+
+# write_num_fd(edi=fd, rax=val)
+write_num_fd:
+    push rdi
+    lea rsi, [rip+numbuf+24]
+    mov ecx, 10
+.Lwn:
+    xor edx, edx
+    div rcx
+    add dl, '0'
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz .Lwn
+    lea rdx, [rip+numbuf+24]
+    sub rdx, rsi
+    pop rdi
+    jmp write_fd
+
+# decode(rax = (shard << 60) | offset) -> rax = mapped address
+decode:
+    mov rcx, rax
+    shr rcx, 60
+    movabs rdx, LOW60
+    and rax, rdx
+    lea rdx, [rip+base]
+    add rax, [rdx+rcx*8]
+    ret
+
+# ---- one decoder layer; r12 = layer record, r15 = layer index ----
+layer:
+    push r12
+    push r15
+    cmp qword ptr [rip+quiet], 0
+    jne .Lgeom_sel
+    SAY 2, m_layer
+    mov edi, 2
+    mov rax, r15
+    call write_num_fd
+    cmp qword ptr [r12], 0
+    jne .Llog_full
+    SAY 2, m_slide
+    jmp .Lgeom_sel
+.Llog_full:
+    SAY 2, m_full
+.Lgeom_sel:
+    cmp qword ptr [r12], 0
+    jne .Lgeom_full
+    mov qword ptr [rip+c_hd], 256
+    mov qword ptr [rip+c_nkvh], 16
+    mov qword ptr [rip+c_gsh], 1
+    lea rax, [rip+cosS]
+    mov [rip+c_cos], rax
+    lea rax, [rip+sinS]
+    mov [rip+c_sin], rax
+    jmp .Lgeom_done
+.Lgeom_full:
+    mov qword ptr [rip+c_hd], 512
+    mov qword ptr [rip+c_nkvh], 4
+    mov qword ptr [rip+c_gsh], 3
+    lea rax, [rip+cosF]
+    mov [rip+c_cos], rax
+    lea rax, [rip+sinF]
+    mov [rip+c_sin], rax
+.Lgeom_done:
+    mov rax, [rip+c_hd]
+    shr rax, 1
+    mov [rip+c_half], rax
+    mov rax, [rip+c_hd]
+    shl rax, 5
+    mov [rip+c_nq], rax
+    mov rax, [rip+c_hd]
+    imul rax, [rip+c_nkvh]
+    mov [rip+c_nkv], rax
+
+    lea rsi, [rip+x]
+    lea rdi, [rip+hbuf]
+    FIELD rdx, 1
+    mov ecx, H
+    mov r8, [rip+ntok]
+    call rmsnorm_rows
+    FIELD rdi, 6
+    lea rsi, [rip+hbuf]
+    lea rdx, [rip+q]
+    mov ecx, H
+    mov r8, [rip+c_nq]
+    call matmul
+    FIELD rdi, 7
+    lea rsi, [rip+hbuf]
+    lea rdx, [rip+k]
+    mov ecx, H
+    mov r8, [rip+c_nkv]
+    call matmul
+    cmp qword ptr [r12+8*8], 0
+    je .Lv_from_k
+    FIELD rdi, 8
+    lea rsi, [rip+hbuf]
+    lea rdx, [rip+v]
+    mov ecx, H
+    mov r8, [rip+c_nkv]
+    call matmul
+    jmp .Lv_done
+.Lv_from_k:
+    lea rsi, [rip+k]
+    lea rdi, [rip+v]
+    mov rcx, [rip+ntok]
+    imul rcx, [rip+c_nkv]
+    rep movsd
+.Lv_done:
+    lea rsi, [rip+q]
+    mov rdi, rsi
+    FIELD rdx, 10
+    mov rcx, [rip+c_hd]
+    mov r8, [rip+ntok]
+    shl r8, 5
+    call rmsnorm_rows
+    lea rsi, [rip+k]
+    mov rdi, rsi
+    FIELD rdx, 11
+    mov rcx, [rip+c_hd]
+    mov r8, [rip+ntok]
+    imul r8, [rip+c_nkvh]
+    call rmsnorm_rows
+    lea rsi, [rip+v]
+    mov rdi, rsi
+    xor edx, edx
+    mov rcx, [rip+c_hd]
+    mov r8, [rip+ntok]
+    imul r8, [rip+c_nkvh]
+    call rmsnorm_rows
+    lea rdi, [rip+q]
+    mov esi, 32
+    call rope_apply
+    lea rdi, [rip+k]
+    mov rsi, [rip+c_nkvh]
+    call rope_apply
+    call attention
+    FIELD rdi, 9
+    lea rsi, [rip+att]
+    lea rdx, [rip+tbuf]
+    mov rcx, [rip+c_nq]
+    mov r8d, H
+    call matmul
+    lea rsi, [rip+tbuf]
+    mov rdi, rsi
+    FIELD rdx, 2
+    mov ecx, H
+    mov r8, [rip+ntok]
+    call rmsnorm_rows
+    call add_residual
+
+    lea rsi, [rip+x]
+    lea rdi, [rip+hbuf]
+    FIELD rdx, 3
+    mov ecx, H
+    mov r8, [rip+ntok]
+    call rmsnorm_rows
+    FIELD rdi, 12
+    lea rsi, [rip+hbuf]
+    lea rdx, [rip+g]
+    mov ecx, H
+    mov r8d, FF
+    call matmul
+    FIELD rdi, 13
+    lea rsi, [rip+hbuf]
+    lea rdx, [rip+u]
+    mov ecx, H
+    mov r8d, FF
+    call matmul
+    call geglu
+    FIELD rdi, 14
+    lea rsi, [rip+g]
+    lea rdx, [rip+tbuf]
+    mov ecx, FF
+    mov r8d, H
+    call matmul
+    lea rsi, [rip+tbuf]
+    mov rdi, rsi
+    FIELD rdx, 4
+    mov ecx, H
+    mov r8, [rip+ntok]
+    call rmsnorm_rows
+    call add_residual
+
+    FIELD rax, 5
+    movzx eax, word ptr [rax]
+    shl eax, 16
+    test eax, 0x7F800000
+    jnz .Lscalar_ok
+    xor eax, eax
+.Lscalar_ok:
+    vmovd xmm1, eax
+    vbroadcastss ymm1, xmm1
+    lea rdi, [rip+x]
+    imul rcx, [rip+ntok], H
+    call scale_vec
+    pop r15
+    pop r12
+    ret
+
+# bf16_to_f32(rsi=src, rdi=dst, rcx=n, n % 8 == 0). Flushes exp == 0 to +0.0.
+bf16_to_f32:
+    vpbroadcastd ymm2, dword ptr [rip+i_exp_mask]
+    vpxor ymm4, ymm4, ymm4
+.Lbf16:
+    vpmovzxwd ymm0, [rsi]
+    vpslld ymm0, ymm0, 16
+    vpand ymm3, ymm0, ymm2
+    vpcmpeqd ymm3, ymm3, ymm4
+    vpandn ymm0, ymm3, ymm0
+    vmovups [rdi], ymm0
+    add rsi, 16
+    add rdi, 32
+    sub rcx, 8
+    jnz .Lbf16
+    ret
+
+scale_vec:
+    vmulps ymm0, ymm1, [rdi]
+    vmovups [rdi], ymm0
+    add rdi, 32
+    sub rcx, 8
+    jnz scale_vec
+    ret
+
+dot:
+    vxorps ymm0, ymm0, ymm0
+    vxorps ymm1, ymm1, ymm1
+    vxorps ymm2, ymm2, ymm2
+    vxorps ymm3, ymm3, ymm3
+.Ldot:
+    vmovups ymm4, [rsi]
+    vfmadd231ps ymm0, ymm4, [rdi]
+    vmovups ymm4, [rsi+32]
+    vfmadd231ps ymm1, ymm4, [rdi+32]
+    vmovups ymm4, [rsi+64]
+    vfmadd231ps ymm2, ymm4, [rdi+64]
+    vmovups ymm4, [rsi+96]
+    vfmadd231ps ymm3, ymm4, [rdi+96]
+    add rsi, 128
+    add rdi, 128
+    sub rcx, 32
+    jnz .Ldot
+    vaddps ymm0, ymm0, ymm1
+    vaddps ymm2, ymm2, ymm3
+    vaddps ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps xmm0, xmm0, xmm1
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+    ret
+
+matmul:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbp, r8
+    xor ebx, ebx
+.Lmm_row:
+    mov rsi, r12
+    lea rdi, [rip+row]
+    mov rcx, r15
+    call bf16_to_f32
+    xor r9d, r9d
+    mov r10, r13
+    lea r11, [r14+rbx*4]
+.Lmm_tok:
+    lea rsi, [rip+row]
+    mov rdi, r10
+    mov rcx, r15
+    call dot
+    vmovss [r11], xmm0
+    lea r10, [r10+r15*4]
+    lea r11, [r11+rbp*4]
+    inc r9
+    cmp r9, [rip+ntok]
+    jb .Lmm_tok
+    lea r12, [r12+r15*2]
+    inc rbx
+    cmp rbx, rbp
+    jb .Lmm_row
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+rmsnorm_rows:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rsi
+    mov r13, rdi
+    mov r14, rcx
+    mov r15, r8
+    mov rbx, rdx
+    test rdx, rdx
+    jz .Lrn_row
+    mov rsi, rdx
+    lea rdi, [rip+wvec]
+    call bf16_to_f32
+.Lrn_row:
+    mov rsi, r12
+    mov rdi, r12
+    mov rcx, r14
+    call dot
+    vcvtsi2ss xmm1, xmm1, r14
+    vdivss xmm0, xmm0, xmm1
+    vaddss xmm0, xmm0, [rip+f_eps]
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss xmm1, [rip+f_one]
+    vdivss xmm1, xmm1, xmm0
+    vbroadcastss ymm1, xmm1
+    xor ecx, ecx
+    lea rdx, [rip+wvec]
+.Lrn_col:
+    vmulps ymm0, ymm1, [r12+rcx*4]
+    test rbx, rbx
+    jz .Lrn_store
+    vmulps ymm0, ymm0, [rdx+rcx*4]
+.Lrn_store:
+    vmovups [r13+rcx*4], ymm0
+    add rcx, 8
+    cmp rcx, r14
+    jb .Lrn_col
+    lea r12, [r12+r14*4]
+    lea r13, [r13+r14*4]
+    dec r15
+    jnz .Lrn_row
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+x87_pow2:
+    fld st(0)
+    frndint
+    fxch
+    fsub st(0), st(1)
+    f2xm1
+    fld1
+    faddp
+    fscale
+    fstp st(1)
+    ret
+
+x87_exp:
+    fldl2e
+    fmulp
+    jmp x87_pow2
+
+freq_table:
+    xor r10d, r10d
+.Lft:
+    lea eax, [r10+r10]
+    mov [rip+scratch], eax
+    mov [rip+scratch+4], r8d
+    mov [rip+scratch+8], r9d
+    fild dword ptr [rip+scratch]
+    fidiv dword ptr [rip+scratch+4]
+    fldl2t
+    fmulp
+    fimul dword ptr [rip+scratch+8]
+    fchs
+    call x87_pow2
+    lea rax, [rip+invf]
+    fstp dword ptr [rax+r10*4]
+    inc r10d
+    cmp r10d, ecx
+    jb .Lft
+    ret
+
+angle_table:
+    xor r8d, r8d
+.Lat_pos:
+    xor r9d, r9d
+.Lat_j:
+    cmp r9d, ecx
+    jae .Lat_nope
+    vcvtsi2ss xmm0, xmm0, r8d
+    lea rax, [rip+invf]
+    vmulss xmm0, xmm0, [rax+r9*4]
+    vmovss [rip+scratch], xmm0
+    fld dword ptr [rip+scratch]
+    fsincos
+    fstp dword ptr [rdi+r9*4]
+    fstp dword ptr [rsi+r9*4]
+    jmp .Lat_next
+.Lat_nope:
+    mov dword ptr [rdi+r9*4], 0x3f800000
+    mov dword ptr [rsi+r9*4], 0
+.Lat_next:
+    inc r9d
+    cmp r9d, edx
+    jb .Lat_j
+    lea rdi, [rdi+rdx*4]
+    lea rsi, [rsi+rdx*4]
+    inc r8
+    cmp r8, [rip+ntok]
+    jb .Lat_pos
+    ret
+
+rope_tables:
+    mov ecx, 128
+    mov r8d, 256
+    mov r9d, 4
+    call freq_table
+    lea rdi, [rip+cosS]
+    lea rsi, [rip+sinS]
+    mov ecx, 128
+    mov edx, 128
+    call angle_table
+    mov ecx, 64
+    mov r8d, 512
+    mov r9d, 6
+    call freq_table
+    lea rdi, [rip+cosF]
+    lea rsi, [rip+sinF]
+    mov ecx, 64
+    mov edx, 256
+    call angle_table
+    ret
+
+rope_apply:
+    push rbx
+    mov rbx, [rip+c_half]
+    xor r8d, r8d
+.Lra_pos:
+    mov rax, r8
+    imul rax, rbx
+    shl rax, 2
+    mov r10, [rip+c_cos]
+    add r10, rax
+    mov r11, [rip+c_sin]
+    add r11, rax
+    mov r9, rsi
+.Lra_head:
+    xor ecx, ecx
+    lea rdx, [rdi+rbx*4]
+.Lra_j:
+    vmovups ymm0, [rdi+rcx*4]
+    vmovups ymm1, [rdx+rcx*4]
+    vmovups ymm2, [r10+rcx*4]
+    vmovups ymm3, [r11+rcx*4]
+    vmulps ymm4, ymm0, ymm2
+    vmulps ymm5, ymm1, ymm3
+    vsubps ymm4, ymm4, ymm5
+    vmulps ymm5, ymm1, ymm2
+    vmulps ymm6, ymm0, ymm3
+    vaddps ymm5, ymm5, ymm6
+    vmovups [rdi+rcx*4], ymm4
+    vmovups [rdx+rcx*4], ymm5
+    add ecx, 8
+    cmp rcx, rbx
+    jb .Lra_j
+    lea rdi, [rdi+rbx*8]
+    dec r9
+    jnz .Lra_head
+    inc r8
+    cmp r8, [rip+ntok]
+    jb .Lra_pos
+    pop rbx
+    ret
+
+attention:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbp, [rip+c_hd]
+    shl rbp, 2
+    xor r12d, r12d
+.Lat_t:
+    xor r13d, r13d
+.Lat_h:
+    mov rax, r12
+    shl rax, 5
+    add rax, r13
+    imul rax, rbp
+    lea rbx, [rip+q]
+    add rbx, rax
+    mov r14, r13
+    mov rcx, [rip+c_gsh]
+    shr r14, cl
+    imul r14, rbp
+    xor r15d, r15d
+.Lat_score:
+    mov rax, r15
+    imul rax, [rip+c_nkv]
+    shl rax, 2
+    lea rdi, [rip+k]
+    add rdi, rax
+    add rdi, r14
+    mov rsi, rbx
+    mov rcx, [rip+c_hd]
+    call dot
+    lea rax, [rip+scores]
+    vmovss [rax+r15*4], xmm0
+    inc r15
+    cmp r15, r12
+    jbe .Lat_score
+    lea rax, [rip+scores]
+    vmovss xmm1, [rax]
+    xor ecx, ecx
+.Lat_max:
+    vmaxss xmm1, xmm1, [rax+rcx*4]
+    inc rcx
+    cmp rcx, r12
+    jbe .Lat_max
+    vxorps xmm2, xmm2, xmm2
+    xor ecx, ecx
+.Lat_exp:
+    vmovss xmm0, [rax+rcx*4]
+    vsubss xmm0, xmm0, xmm1
+    vmovss [rip+scratch], xmm0
+    fld dword ptr [rip+scratch]
+    call x87_exp
+    fstp dword ptr [rax+rcx*4]
+    vaddss xmm2, xmm2, [rax+rcx*4]
+    inc rcx
+    cmp rcx, r12
+    jbe .Lat_exp
+    mov rax, r12
+    shl rax, 5
+    add rax, r13
+    imul rax, rbp
+    lea rdi, [rip+att]
+    add rdi, rax
+    vxorps ymm0, ymm0, ymm0
+    xor ecx, ecx
+.Lat_zero:
+    vmovups [rdi+rcx*4], ymm0
+    add ecx, 8
+    cmp ecx, [rip+c_hd]
+    jb .Lat_zero
+    xor r15d, r15d
+.Lat_v:
+    lea rax, [rip+scores]
+    vmovss xmm0, [rax+r15*4]
+    vdivss xmm0, xmm0, xmm2
+    vbroadcastss ymm0, xmm0
+    mov rax, r15
+    imul rax, [rip+c_nkv]
+    shl rax, 2
+    lea rsi, [rip+v]
+    add rsi, rax
+    add rsi, r14
+    xor ecx, ecx
+.Lat_acc:
+    vmovups ymm1, [rdi+rcx*4]
+    vfmadd231ps ymm1, ymm0, [rsi+rcx*4]
+    vmovups [rdi+rcx*4], ymm1
+    add ecx, 8
+    cmp ecx, [rip+c_hd]
+    jb .Lat_acc
+    inc r15
+    cmp r15, r12
+    jbe .Lat_v
+    inc r13
+    cmp r13, 32
+    jb .Lat_h
+    inc r12
+    cmp r12, [rip+ntok]
+    jb .Lat_t
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+geglu:
+    lea rdi, [rip+g]
+    lea rsi, [rip+u]
+    imul rcx, [rip+ntok], FF
+.Lgg:
+    fld dword ptr [rdi]
+    fld st(0)
+    fmul st(0), st(0)
+    fmul st(0), st(1)
+    fmul qword ptr [rip+k_gelu_a]
+    fadd st(0), st(1)
+    fmul qword ptr [rip+k_gelu_c]
+    fadd st(0), st(0)
+    call x87_exp
+    fld1
+    faddp
+    fld qword ptr [rip+k_two]
+    fdiv st(0), st(1)
+    fstp st(1)
+    fld1
+    fsub st(0), st(1)
+    fstp st(1)
+    fld1
+    faddp
+    fmulp
+    fmul qword ptr [rip+k_half]
+    fstp dword ptr [rdi]
+    vmovss xmm0, [rdi]
+    vmulss xmm0, xmm0, [rsi]
+    vmovss [rdi], xmm0
+    add rdi, 4
+    add rsi, 4
+    dec rcx
+    jnz .Lgg
+    ret
+
+add_residual:
+    lea rdi, [rip+x]
+    lea rsi, [rip+tbuf]
+    imul rcx, [rip+ntok], H
+.Lres:
+    vmovups ymm0, [rdi]
+    vaddps ymm0, ymm0, [rsi]
+    vmovups [rdi], ymm0
+    add rdi, 32
+    add rsi, 32
+    sub rcx, 8
+    jnz .Lres
+    ret
+
+.section .note.GNU-stack,"",@progbits
