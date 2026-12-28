@@ -2,8 +2,8 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--out file] [--quiet]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--bench] [--out file] [--quiet]
 #
 # Exit codes:
 #   0  = success
@@ -31,6 +31,10 @@
 .equ S_IFREG,       0x8000
 .equ O_WR_CREATE,   0x241           # O_WRONLY | O_CREAT | O_TRUNC
 .equ MODE_0644,     0x1A4
+.equ MAX_GEN_CAP,   1024
+.equ SYS_STAT,      4
+.equ SYS_CLOCK_GET, 228
+.equ CLOCK_MONO,    1
 
 .macro SAY fd, m
     mov edi, \fd
@@ -75,13 +79,16 @@ opt_shard1:   .asciz "--shard1"
 opt_shard2:   .asciz "--shard2"
 opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
+opt_maxtok:   .asciz "--max-tokens"
+opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
 opt_quiet1:   .asciz "-q"
 opt_quiet2:   .asciz "--quiet"
 sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
+p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2]) [--layers 1..60] [--tokens ID,...] [--out FILE] [--quiet]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2]) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--bench] [--out FILE] [--quiet]\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map shard or write output\n"
 MSG m_badfmt, "error: invalid or truncated safetensors shard (failed magic/header/bounds check)\n"
@@ -92,6 +99,12 @@ MSG m_slide,  "  sliding  hd=256 kv=16\n"
 MSG m_full,   "  full     hd=512 kv=4 k=v\n"
 MSG m_head,   "final norm + tied head (262144 x 5376, softcap 30)\n"
 MSG m_next,   "next_token_id="
+MSG m_bench1, "BENCH binary_bytes="
+MSG m_bench2, " mmap_bytes="
+MSG m_bench3, " elapsed_ms="
+MSG m_bench4, " tok_per_sec="
+MSG m_dot,    "."
+MSG m_zero,   "0"
 MSG m_nl,     "\n"
 
 .section .bss
@@ -121,6 +134,12 @@ statb:      .skip 144
 numbuf:     .skip 24
 ntok:       .skip 8
 nlayers:    .skip 8
+max_tokens: .skip 8
+bench_mode: .skip 8
+gen_step:   .skip 8
+out_fd:     .skip 8
+t0_ns:      .skip 8
+tsbuf:      .skip 16
 quiet:      .skip 8
 p_shard1:   .skip 8
 p_shard2:   .skip 8
@@ -144,6 +163,8 @@ c_sin:      .skip 8
 .global _start
 _start:
     mov qword ptr [rip+nlayers], 60
+    mov qword ptr [rip+max_tokens], 1
+    mov qword ptr [rip+out_fd], -1
     mov r12, [rsp]                  # r12 = argc
     lea r13, [rsp+8]                # r13 = argv
     mov r14d, 1                     # i = 1
@@ -206,6 +227,18 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_tokens
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_maxtok]
+    call streq
+    test eax, eax
+    jnz .Lopt_maxtok
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_bench]
+    call streq
+    test eax, eax
+    jnz .Lopt_bench
 
     mov rdi, rbx
     lea rsi, [rip+opt_out]
@@ -286,6 +319,27 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_maxtok:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    test eax, eax
+    jz arg_fail
+    cmp eax, MAX_GEN_CAP
+    ja arg_fail
+    mov [rip+max_tokens], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_bench:
+    mov qword ptr [rip+bench_mode], 1
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_out:
     inc r14
     cmp r14, r12
@@ -298,6 +352,11 @@ _start:
 .Larg_done:
     cmp qword ptr [rip+p_shard1], 0
     je arg_fail
+    cmp qword ptr [rip+max_tokens], 1
+    jbe .Lchk_tok_src
+    cmp qword ptr [rip+nlayers], 60
+    jne arg_fail
+.Lchk_tok_src:
 
     # Parse tokens early (either --tokens CSV or uint32 LE stdin)
     mov rdi, [rip+p_tokens]
@@ -392,6 +451,29 @@ _start:
     call map_and_validate_shard
 
 .Lshards_ok:
+    cmp qword ptr [rip+bench_mode], 0
+    je .Lno_t0
+    call now_ns
+    mov [rip+t0_ns], rax
+.Lno_t0:
+    # For autoregressive mode (--max-tokens > 1) with --out, open output file once for uint32 LE stream
+    cmp qword ptr [rip+max_tokens], 1
+    jbe .Lgen_init
+    mov rdi, [rip+p_out]
+    test rdi, rdi
+    jz .Lgen_init
+    mov eax, 2                      # open(p_out, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    mov esi, O_WR_CREATE
+    mov edx, MODE_0644
+    syscall
+    test rax, rax
+    js io_fail
+    mov [rip+out_fd], rax
+
+.Lgen_init:
+    mov qword ptr [rip+gen_step], 0
+
+.Lgen_loop:
     # ---- embeddings ----
     LOG m_embed
     xor r13d, r13d
@@ -433,12 +515,16 @@ _start:
     cmp qword ptr [rip+nlayers], 60
     je .Lhead
 
-    # Partial run (< 60 layers): write hidden state [ntok][H] to --out or stdout
+    # Partial run (< 60 layers): write hidden state to --out, or stdout when not in --bench mode
+    cmp qword ptr [rip+p_out], 0
+    jne .Lemit_partial
+    cmp qword ptr [rip+bench_mode], 0
+    jne .Lafter_run
+.Lemit_partial:
     lea rsi, [rip+x]
     imul rdx, [rip+ntok], H*4
     call emit_output
-    xor edi, edi
-    jmp exit
+    jmp .Lafter_run
 
 .Lhead:
     LOG m_head
@@ -493,19 +579,70 @@ _start:
     cmp rbx, VOCAB
     jb .Lhead_v
 
-    # Always report argmax token id to stdout
+    # Report predicted argmax token id to stdout via sys_write
     SAY 1, m_next
     mov edi, 1
     mov rax, r13
     call write_num_fd
     SAY 1, m_nl
 
-    # Optionally save full logits to --out file
+    cmp qword ptr [rip+max_tokens], 1
+    ja .Lgen_multi
+
+    # Single-step mode: optionally save full logits to --out file
     cmp qword ptr [rip+p_out], 0
-    je .Ldone_ok
+    je .Lafter_run
     lea rsi, [rip+logits]
     mov edx, VOCAB*4
     call emit_output
+    jmp .Lafter_run
+
+.Lgen_multi:
+    # Optional binary uint32 LE token stream to --out file
+    mov rdi, [rip+out_fd]
+    test rdi, rdi
+    js .Lgen_advance
+    mov dword ptr [rip+scratch], r13d
+    lea rsi, [rip+scratch]
+    mov edx, 4
+    call write_fd
+
+.Lgen_advance:
+    mov rax, [rip+gen_step]
+    inc rax
+    mov [rip+gen_step], rax
+    cmp rax, [rip+max_tokens]
+    jae .Lgen_close
+
+    # Append predicted token to context window (slide window by 1 if at TMAX)
+    mov rcx, [rip+ntok]
+    cmp rcx, TMAX
+    jae .Lslide_ctx
+    lea rax, [rip+tokens]
+    mov [rax+rcx*4], r13d
+    inc rcx
+    mov [rip+ntok], rcx
+    jmp .Lgen_loop
+
+.Lslide_ctx:
+    lea rdi, [rip+tokens]
+    lea rsi, [rip+tokens+4]
+    mov ecx, TMAX - 1
+    rep movsd
+    mov [rip+tokens+(TMAX-1)*4], r13d
+    jmp .Lgen_loop
+
+.Lgen_close:
+    mov rdi, [rip+out_fd]
+    test rdi, rdi
+    js .Lafter_run
+    mov eax, 3                      # close(out_fd)
+    syscall
+
+.Lafter_run:
+    cmp qword ptr [rip+bench_mode], 0
+    je .Ldone_ok
+    call emit_bench_report
 .Ldone_ok:
     xor edi, edi
     jmp exit
@@ -796,6 +933,108 @@ emit_output:
     pop rsi
     mov edi, 1
     call write_fd
+    pop rbx
+    ret
+
+# now_ns() -> rax = CLOCK_MONOTONIC nanoseconds
+now_ns:
+    mov eax, SYS_CLOCK_GET
+    mov edi, CLOCK_MONO
+    lea rsi, [rip+tsbuf]
+    syscall
+    test rax, rax
+    js .Lnns_zero
+    mov rax, [rip+tsbuf]
+    imul rax, rax, 1000000000
+    add rax, [rip+tsbuf+8]
+    ret
+.Lnns_zero:
+    xor eax, eax
+    ret
+
+# emit_bench_report(): prints binary_bytes, mmap_bytes, elapsed_ms, tok_per_sec to stdout
+emit_bench_report:
+    push rbx
+    push r12
+    push r13
+    push r14
+    call now_ns
+    sub rax, [rip+t0_ns]
+    jns .Lbr_pos
+    xor eax, eax
+.Lbr_pos:
+    mov r12, rax                    # elapsed_ns
+
+    # binary_bytes via stat("/proc/self/exe")
+    mov eax, SYS_STAT
+    lea rdi, [rip+p_self_exe]
+    lea rsi, [rip+statb]
+    syscall
+    xor ebx, ebx
+    test rax, rax
+    jnz .Lbr_got_bin
+    mov rbx, [rip+statb+STAT_SIZE_OFF]
+.Lbr_got_bin:
+    SAY 1, m_bench1
+    mov edi, 1
+    mov rax, rbx
+    call write_num_fd
+
+    # mmap_bytes = size[0] + size[1]
+    SAY 1, m_bench2
+    mov rax, [rip+size]
+    add rax, [rip+size+8]
+    mov edi, 1
+    call write_num_fd
+
+    # elapsed_ms = elapsed_ns / 1_000_000
+    SAY 1, m_bench3
+    mov rax, r12
+    xor edx, edx
+    mov rcx, 1000000
+    div rcx
+    mov edi, 1
+    call write_num_fd
+
+    # tok_per_sec = (tokens * 100_000_000) / elapsed_us -> whole.frac (2 decimals)
+    SAY 1, m_bench4
+    mov rax, r12
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov r13, rax                    # elapsed_us
+    xor r14d, r14d                  # centi_tps = 0
+    test r13, r13
+    jz .Lbr_print_tps
+    mov rax, [rip+ntok]
+    cmp qword ptr [rip+nlayers], 60
+    jne .Lbr_mul_tps
+    mov rax, [rip+max_tokens]
+.Lbr_mul_tps:
+    mov rcx, 100000000
+    mul rcx                         # rdx:rax = tokens * 1e8
+    div r13                         # rax = centi_tps
+    mov r14, rax
+.Lbr_print_tps:
+    mov rax, r14
+    xor edx, edx
+    mov rcx, 100
+    div rcx                         # rax = whole, rdx = frac (0..99)
+    mov r14, rdx
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_dot
+    cmp r14, 10
+    jae .Lbr_frac
+    SAY 1, m_zero
+.Lbr_frac:
+    mov edi, 1
+    mov rax, r14
+    call write_num_fd
+    SAY 1, m_nl
+    pop r14
+    pop r13
+    pop r12
     pop rbx
     ret
 
