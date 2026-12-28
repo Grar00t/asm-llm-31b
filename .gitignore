@@ -1,0 +1,8 @@
+g4_layer0/g4_layer0
+g4_layer_full/g4_layer_full
+g4_forward/g4_forward
+tests/test_bf16_flush
+tests/test_x87_pow2
+*.o
+*.f32
+*.u32
