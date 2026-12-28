@@ -2,8 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--bench] [--out file] [--quiet]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--bench] [--out file] [--quiet]
+#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--out file]
 #
 # Exit codes:
 #   0  = success
@@ -34,7 +35,12 @@
 .equ MAX_GEN_CAP,   1024
 .equ SYS_STAT,      4
 .equ SYS_CLOCK_GET, 228
+.equ SYS_GETRANDOM, 318
 .equ CLOCK_MONO,    1
+.equ TOPK,          64
+.equ VOCAB_MAGIC,   0x31563447      # "G4V1"
+.equ VOCAB_VER,     1
+.equ VOCAB_MAX_ENT, 1048576
 
 .macro SAY fd, m
     mov edi, \fd
@@ -65,8 +71,10 @@ k_gelu_a:   .double 0.044715
 k_half:     .double 0.5
 k_two:      .double 2.0
 k_cap:      .double 30.0
+k_inv_2p53: .double 1.1102230246251565e-16
 f_one:      .float 1.0
 f_eps:      .float 0.000001
+f_ninf:     .long 0xFF800000
 f_embscale: .float 73.32121111929359      # sqrt(5376)
 i_4:        .long 4
 i_6:        .long 6
@@ -80,6 +88,10 @@ opt_shard2:   .asciz "--shard2"
 opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
 opt_maxtok:   .asciz "--max-tokens"
+opt_temp:     .asciz "--temp"
+opt_seed:     .asciz "--seed"
+opt_vocab:    .asciz "--vocab"
+opt_logitsin: .asciz "--logits-in"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
 opt_quiet1:   .asciz "-q"
@@ -88,10 +100,10 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2]) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--bench] [--out FILE] [--quiet]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab FILE] [--bench] [--out FILE] [--quiet]\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
-MSG m_io,     "error: cannot open/map shard or write output\n"
-MSG m_badfmt, "error: invalid or truncated safetensors shard (failed magic/header/bounds check)\n"
+MSG m_io,     "error: cannot open/map input or write output\n"
+MSG m_badfmt, "error: invalid or truncated safetensors/vocab/logits file (failed magic/header/bounds check)\n"
 MSG m_tok,    "error: need 1..32 token ids in 0..262143 (via --tokens or uint32 LE stdin)\n"
 MSG m_embed,  "embedding    262144 x 5376\n"
 MSG m_layer,  "layer "
@@ -140,6 +152,19 @@ gen_step:   .skip 8
 out_fd:     .skip 8
 t0_ns:      .skip 8
 tsbuf:      .skip 16
+temp_f32:   .skip 8
+temp_pos:   .skip 8
+seed_given: .skip 8
+prng_state: .skip 8
+p_vocab:    .skip 8
+vocab_base: .skip 8
+vocab_pool: .skip 8
+vocab_cnt:  .skip 8
+p_logitsin: .skip 8
+logits_cnt: .skip 8
+topk_id:    .skip TOPK*4
+topk_val:   .skip TOPK*4
+topk_w:     .skip TOPK*8
 quiet:      .skip 8
 p_shard1:   .skip 8
 p_shard2:   .skip 8
@@ -233,6 +258,30 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_maxtok
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_temp]
+    call streq
+    test eax, eax
+    jnz .Lopt_temp
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_seed]
+    call streq
+    test eax, eax
+    jnz .Lopt_seed
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_vocab]
+    call streq
+    test eax, eax
+    jnz .Lopt_vocab
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_logitsin]
+    call streq
+    test eax, eax
+    jnz .Lopt_logitsin
 
     mov rdi, rbx
     lea rsi, [rip+opt_bench]
@@ -335,6 +384,54 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_temp:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_nonneg_f32
+    test eax, eax
+    jz arg_fail
+    vmovss [rip+temp_f32], xmm0
+    vxorps xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    seta al
+    movzx eax, al
+    mov [rip+temp_pos], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_seed:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u64
+    test edx, edx
+    jz arg_fail
+    mov [rip+prng_state], rax
+    mov qword ptr [rip+seed_given], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_vocab:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_vocab], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_logitsin:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_logitsin], rax
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_bench:
     mov qword ptr [rip+bench_mode], 1
     inc r14
@@ -350,6 +447,37 @@ _start:
     jmp .Larg_loop
 
 .Larg_done:
+    # Seed PRNG via sys_getrandom if --temp > 0 and --seed not given
+    cmp qword ptr [rip+temp_pos], 0
+    je .Lprng_ready
+    cmp qword ptr [rip+seed_given], 0
+    jne .Lprng_fix_zero
+    mov eax, SYS_GETRANDOM
+    lea rdi, [rip+prng_state]
+    mov esi, 8
+    xor edx, edx
+    syscall
+    cmp rax, 8
+    jne io_fail
+.Lprng_fix_zero:
+    cmp qword ptr [rip+prng_state], 0
+    jne .Lprng_ready
+    movabs rax, 0x9E3779B97F4A7C15
+    mov [rip+prng_state], rax
+.Lprng_ready:
+
+    # Optional --vocab G4V1 binary table validation (strict bounds check upfront)
+    mov rdi, [rip+p_vocab]
+    test rdi, rdi
+    jz .Lno_vocab
+    call map_and_validate_vocab
+.Lno_vocab:
+
+    # Standalone --logits-in mode: validate raw FP32 logits file and run sampling/vocab loop directly
+    mov rdi, [rip+p_logitsin]
+    test rdi, rdi
+    jnz run_logits_only
+
     cmp qword ptr [rip+p_shard1], 0
     je arg_fail
     cmp qword ptr [rip+max_tokens], 1
@@ -579,12 +707,13 @@ _start:
     cmp rbx, VOCAB
     jb .Lhead_v
 
-    # Report predicted argmax token id to stdout via sys_write
-    SAY 1, m_next
-    mov edi, 1
+    # Select token: greedy argmax when --temp == 0, else top-K weighted softmax sample
+    mov rcx, VOCAB
+    call select_token_from_logits   # -> r13 = chosen token id
+
+    # Emit decoded UTF-8 token via --vocab if loaded, else next_token_id=<id>\n
     mov rax, r13
-    call write_num_fd
-    SAY 1, m_nl
+    call emit_token_output
 
     cmp qword ptr [rip+max_tokens], 1
     ja .Lgen_multi
@@ -670,6 +799,449 @@ io_fail:
 exit:
     mov eax, 60
     syscall
+
+# ---- standalone --logits-in sampling & vocab driver ----
+run_logits_only:
+    # Open, fstat, validate (regular file, 4..VOCAB*4 bytes, multiple of 4), read into logits[]
+    mov eax, 2
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js io_fail
+    mov rbx, rax
+    mov eax, 5
+    mov rdi, rbx
+    lea rsi, [rip+statb]
+    syscall
+    test rax, rax
+    jnz .Lmap_close_io
+    mov eax, dword ptr [rip+statb+STAT_MODE_OFF]
+    and eax, S_IFMT
+    cmp eax, S_IFREG
+    jne .Lmap_close_bad
+    mov r15, [rip+statb+STAT_SIZE_OFF]
+    test r15, r15
+    jz .Lmap_close_bad
+    test r15, 3
+    jnz .Lmap_close_bad
+    cmp r15, VOCAB*4
+    ja .Lmap_close_bad
+    mov r14, r15
+    shr r14, 2                      # logits_cnt
+    mov [rip+logits_cnt], r14
+    xor r12d, r12d
+.Lrd_log:
+    xor eax, eax
+    mov rdi, rbx
+    lea rsi, [rip+logits]
+    add rsi, r12
+    mov rdx, r15
+    sub rdx, r12
+    syscall
+    cmp rax, -4
+    je .Lrd_log
+    test rax, rax
+    jle .Lmap_close_io
+    add r12, rax
+    cmp r12, r15
+    jb .Lrd_log
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+
+    # Optional --out file for uint32 LE token stream when --max-tokens > 1
+    cmp qword ptr [rip+max_tokens], 1
+    jbe .Llo_timing
+    mov rdi, [rip+p_out]
+    test rdi, rdi
+    jz .Llo_timing
+    mov eax, 2
+    mov esi, O_WR_CREATE
+    mov edx, MODE_0644
+    syscall
+    test rax, rax
+    js io_fail
+    mov [rip+out_fd], rax
+
+.Llo_timing:
+    cmp qword ptr [rip+bench_mode], 0
+    je .Llo_loop_init
+    call now_ns
+    mov [rip+t0_ns], rax
+.Llo_loop_init:
+    mov qword ptr [rip+gen_step], 0
+.Llo_loop:
+    mov rcx, [rip+logits_cnt]
+    call select_token_from_logits   # -> r13
+    mov rax, r13
+    call emit_token_output
+    mov rdi, [rip+out_fd]
+    test rdi, rdi
+    js .Llo_next
+    mov dword ptr [rip+scratch], r13d
+    lea rsi, [rip+scratch]
+    mov edx, 4
+    call write_fd
+.Llo_next:
+    mov rax, [rip+gen_step]
+    inc rax
+    mov [rip+gen_step], rax
+    cmp rax, [rip+max_tokens]
+    jb .Llo_loop
+    jmp .Lgen_close
+
+# ---- strict G4V1 binary vocab loader: sys_open + sys_fstat + sys_mmap + full table bounds check ----
+map_and_validate_vocab:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov eax, 2
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js io_fail
+    mov rbx, rax
+    mov eax, 5
+    mov rdi, rbx
+    lea rsi, [rip+statb]
+    syscall
+    test rax, rax
+    jnz .Lmap_close_io
+    mov eax, dword ptr [rip+statb+STAT_MODE_OFF]
+    and eax, S_IFMT
+    cmp eax, S_IFREG
+    jne .Lmap_close_bad
+    mov r15, [rip+statb+STAT_SIZE_OFF]
+    cmp r15, 16
+    jb .Lmap_close_bad
+    mov eax, 9                      # mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    xor edi, edi
+    mov rsi, r15
+    mov edx, 1
+    mov r10d, 2
+    mov r8, rbx
+    xor r9d, r9d
+    syscall
+    cmp rax, -4096
+    ja .Lmap_close_io
+    push rax
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+    pop r12                         # r12 = vocab_base
+
+    # Header: magic="G4V1", version=1, 1 <= vocab_size <= VOCAB_MAX_ENT, 16 + 8*N + string_bytes <= file_size
+    cmp dword ptr [r12+0], VOCAB_MAGIC
+    jne bad_format
+    cmp dword ptr [r12+4], VOCAB_VER
+    jne bad_format
+    mov r13d, dword ptr [r12+8]     # r13 = vocab_size (zero-extended)
+    test r13, r13
+    jz bad_format
+    cmp r13, VOCAB_MAX_ENT
+    ja bad_format
+    mov r14d, dword ptr [r12+12]    # r14 = string_bytes (zero-extended)
+    lea rax, [r13*8+16]             # pool offset from file start
+    mov rdx, rax
+    add rdx, r14
+    jc bad_format
+    cmp rdx, r15
+    ja bad_format
+
+    # Strict bounds scan over every (off, len) index entry
+    lea rsi, [r12+16]
+    xor ecx, ecx
+.Lv_scan:
+    mov edi, dword ptr [rsi+rcx*8]      # off
+    mov edx, dword ptr [rsi+rcx*8+4]    # len
+    cmp rdi, r14
+    ja bad_format
+    mov r8, r14
+    sub r8, rdi
+    cmp rdx, r8
+    ja bad_format
+    inc rcx
+    cmp rcx, r13
+    jb .Lv_scan
+
+    mov [rip+vocab_base], r12
+    add rax, r12
+    mov [rip+vocab_pool], rax
+    mov [rip+vocab_cnt], r13
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# emit_token_output(rax=token_id): writes UTF-8 slice if --vocab loaded, else next_token_id=<id>\n
+emit_token_output:
+    push rbx
+    mov rbx, rax
+    mov rdx, [rip+vocab_base]
+    test rdx, rdx
+    jz .Let_fallback
+    cmp rbx, [rip+vocab_cnt]
+    jae .Let_fallback
+    mov eax, dword ptr [rdx+16+rbx*8]       # off
+    mov edx, dword ptr [rdx+16+rbx*8+4]     # len
+    test rdx, rdx
+    jz .Let_done
+    mov rsi, [rip+vocab_pool]
+    add rsi, rax
+    mov edi, 1
+    call write_fd
+    jmp .Let_done
+.Let_fallback:
+    SAY 1, m_next
+    mov edi, 1
+    mov rax, rbx
+    call write_num_fd
+    SAY 1, m_nl
+.Let_done:
+    pop rbx
+    ret
+
+# xorshift64star() -> rax (64-bit pseudo-random)
+xorshift64star:
+    mov rax, [rip+prng_state]
+    mov rdx, rax
+    shr rdx, 12
+    xor rax, rdx
+    mov rdx, rax
+    shl rdx, 25
+    xor rax, rdx
+    mov rdx, rax
+    shr rdx, 27
+    xor rax, rdx
+    mov [rip+prng_state], rax
+    movabs rdx, 0x2545F4914F6CDD1D
+    mul rdx
+    ret
+
+# select_token_from_logits(rcx=count) -> r13 = selected token id
+# When temp_pos == 0: exact greedy argmax over logits[0..count-1].
+# When temp_pos != 0: top-K (K = min(TOPK, count)) exp((logit - max_logit)/temp) weighted sample via xorshift64*.
+select_token_from_logits:
+    push rbx
+    push r12
+    push r14
+    push r15
+    mov r12, rcx                    # count
+
+    # Always find argmax (r13) and max_logit (xmm6)
+    lea rsi, [rip+logits]
+    xor r13d, r13d
+    vmovss xmm6, [rsi]
+    mov ecx, 1
+.Lsm_am:
+    cmp rcx, r12
+    jae .Lsm_am_done
+    vmovss xmm0, [rsi+rcx*4]
+    vucomiss xmm0, xmm6
+    jbe .Lsm_am_next
+    vmovaps xmm6, xmm0
+    mov r13, rcx
+.Lsm_am_next:
+    inc rcx
+    jmp .Lsm_am
+.Lsm_am_done:
+    cmp qword ptr [rip+temp_pos], 0
+    je .Lsm_ret
+
+    # K = min(TOPK, count) in r15
+    mov r15, TOPK
+    cmp r12, r15
+    jae .Lsm_k_ok
+    mov r15, r12
+.Lsm_k_ok:
+    # Initialize topk_val[0..K-1] = -inf, topk_id = 0
+    vmovss xmm7, [rip+f_ninf]       # current min in top-K
+    xor r14d, r14d                  # min_slot = 0
+    xor ecx, ecx
+.Lsm_init:
+    lea rax, [rip+topk_val]
+    vmovss [rax+rcx*4], xmm7
+    lea rax, [rip+topk_id]
+    mov dword ptr [rax+rcx*4], 0
+    inc rcx
+    cmp rcx, r15
+    jb .Lsm_init
+
+    # Scan logits[0..count-1] to populate top-K candidates
+    xor rbx, rbx
+.Lsm_scan:
+    cmp rbx, r12
+    jae .Lsm_exp
+    vmovss xmm0, [rsi+rbx*4]
+    vucomiss xmm0, xmm7
+    jbe .Lsm_scan_next
+    lea rax, [rip+topk_val]
+    vmovss [rax+r14*4], xmm0
+    lea rdx, [rip+topk_id]
+    mov dword ptr [rdx+r14*4], ebx
+    # Recompute min_slot (r14) and min_val (xmm7) across 0..K-1
+    vmovss xmm7, [rax]
+    xor r14d, r14d
+    mov ecx, 1
+.Lsm_remin:
+    cmp rcx, r15
+    jae .Lsm_scan_next
+    vmovss xmm1, [rax+rcx*4]
+    vucomiss xmm7, xmm1
+    jbe .Lsm_remin_next
+    vmovaps xmm7, xmm1
+    mov r14, rcx
+.Lsm_remin_next:
+    inc rcx
+    jmp .Lsm_remin
+.Lsm_scan_next:
+    inc rbx
+    jmp .Lsm_scan
+
+.Lsm_exp:
+    # Compute w[i] = exp((topk_val[i] - max_logit) / temp) in x87 double and sum
+    fldz                            # st0 = sum = 0.0
+    xor ecx, ecx
+.Lsm_ew:
+    lea rax, [rip+topk_val]
+    vmovss xmm0, [rax+rcx*4]
+    vsubss xmm0, xmm0, xmm6
+    vdivss xmm0, xmm0, [rip+temp_f32]
+    vmovss [rip+scratch], xmm0
+    fld dword ptr [rip+scratch]
+    call x87_exp                    # st0 = w[i], st1 = sum
+    lea rax, [rip+topk_w]
+    fst qword ptr [rax+rcx*8]
+    faddp                           # st0 = sum + w[i]
+    inc rcx
+    cmp rcx, r15
+    jb .Lsm_ew
+
+    # Draw uniform u in [0, sum) using xorshift64* (53-bit double precision)
+    call xorshift64star
+    shr rax, 11
+    mov [rip+scratch], rax
+    fild qword ptr [rip+scratch]
+    fmul qword ptr [rip+k_inv_2p53] # st0 = u01, st1 = sum
+    fmulp                           # st0 = target = u01 * sum
+    fstp qword ptr [rip+scratch]
+
+    # Cumulative walk across topk_w[0..K-1]
+    fldz                            # st0 = acc = 0.0
+    xor ecx, ecx
+.Lsm_pick:
+    lea rax, [rip+topk_w]
+    fadd qword ptr [rax+rcx*8]
+    fld qword ptr [rip+scratch]     # st0 = target, st1 = acc
+    fcomip st(0), st(1)             # flags from target vs acc
+    jbe .Lsm_picked                 # target <= acc -> pick slot rcx
+    inc rcx
+    cmp rcx, r15
+    jb .Lsm_pick
+    lea rcx, [r15-1]
+.Lsm_picked:
+    fstp st(0)                      # pop acc
+    lea rax, [rip+topk_id]
+    mov r13d, dword ptr [rax+rcx*4]
+.Lsm_ret:
+    pop r15
+    pop r14
+    pop r12
+    pop rbx
+    ret
+
+# parse_u64(rdi=str) -> rax=val, edx=1 ok / 0 fail
+parse_u64:
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    movzx r8d, byte ptr [rdi]
+    test r8d, r8d
+    jz .Lp64_ret
+.Lp64_loop:
+    movzx r8d, byte ptr [rdi+rcx]
+    test r8d, r8d
+    jz .Lp64_ok
+    sub r8d, '0'
+    cmp r8d, 9
+    ja .Lp64_ret
+    mov r9, 10
+    mul r9                          # rdx:rax = rax * 10
+    test rdx, rdx
+    jnz .Lp64_fail
+    add rax, r8
+    jc .Lp64_fail
+    inc ecx
+    jmp .Lp64_loop
+.Lp64_ok:
+    mov edx, 1
+    ret
+.Lp64_fail:
+    xor edx, edx
+.Lp64_ret:
+    ret
+
+# parse_nonneg_f32(rdi=str) -> xmm0=val, eax=1 ok / 0 fail
+parse_nonneg_f32:
+    xor ecx, ecx                    # seen_digits
+    xor r8d, r8d                    # seen_dot
+    fldz                            # st0 = val = 0.0
+    fld1                            # st0 = scale = 1.0, st1 = val
+    mov dword ptr [rip+scratch+8], 10
+.Lpf_loop:
+    movzx edx, byte ptr [rdi]
+    test edx, edx
+    jz .Lpf_done
+    cmp edx, '.'
+    je .Lpf_dot
+    sub edx, '0'
+    cmp edx, 9
+    ja .Lpf_fail
+    inc ecx
+    mov [rip+scratch], edx
+    test r8d, r8d
+    jnz .Lpf_frac
+    # integer digit: val = val * 10 + d
+    fxch                            # st0 = val, st1 = scale
+    fimul dword ptr [rip+scratch+8]
+    fiadd dword ptr [rip+scratch]
+    fxch                            # st0 = scale, st1 = val
+    inc rdi
+    jmp .Lpf_loop
+.Lpf_frac:
+    # fractional digit: scale /= 10; val += d * scale
+    fidiv dword ptr [rip+scratch+8]
+    fild dword ptr [rip+scratch]
+    fmul st(0), st(1)               # st0 = d * scale, st1 = scale, st2 = val
+    faddp st(2), st(0)              # st0 = scale, st1 = val + d * scale
+    inc rdi
+    jmp .Lpf_loop
+.Lpf_dot:
+    test r8d, r8d
+    jnz .Lpf_fail
+    mov r8d, 1
+    inc rdi
+    jmp .Lpf_loop
+.Lpf_done:
+    fstp st(0)                      # pop scale -> st0 = val
+    test ecx, ecx
+    jz .Lpf_fail1
+    fstp dword ptr [rip+scratch]
+    vmovss xmm0, [rip+scratch]
+    mov eax, 1
+    ret
+.Lpf_fail:
+    fstp st(0)
+.Lpf_fail1:
+    fstp st(0)
+    xor eax, eax
+    ret
 
 # ---- strict weight-file loader: sys_open + sys_fstat + sys_mmap + safetensors header check ----
 # map_and_validate_shard(rdi=path, esi=idx 0|1, edx=expected_hdr_len, rcx=min_bytes)

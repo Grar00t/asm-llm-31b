@@ -1,5 +1,6 @@
 #!/bin/sh
-# Fail-fast CLI, --max-tokens, --bench, static-ELF, and loader bounds/magic verification for build/g4-run.
+# CLI, sampling (--temp/--seed), --vocab (G4V1 bounds/UTF-8), --max-tokens, --bench,
+# static-ELF (ldd), and safetensors loader checks for build/g4-run.
 set -eu
 
 BIN="${1:-./build/g4-run}"
@@ -36,6 +37,10 @@ expect_rc 64 "layers-61" "$BIN" --weights "$TMP" --layers 61 --tokens 2
 expect_rc 64 "max-tokens-0" "$BIN" --weights "$TMP" --max-tokens 0 --tokens 2
 expect_rc 64 "max-tokens-bad" "$BIN" --weights "$TMP" --max-tokens abc --tokens 2
 expect_rc 64 "max-tokens-partial-layers" "$BIN" --weights "$TMP" --layers 1 --max-tokens 2 --tokens 2
+expect_rc 64 "temp-neg" "$BIN" --weights "$TMP" --temp -0.5 --tokens 2
+expect_rc 64 "temp-alpha" "$BIN" --weights "$TMP" --temp abc --tokens 2
+expect_rc 64 "temp-dot-only" "$BIN" --weights "$TMP" --temp . --tokens 2
+expect_rc 64 "seed-alpha" "$BIN" --weights "$TMP" --seed notnum --tokens 2
 
 # 3. Token validation (rc=65)
 expect_rc 65 "token-oob" "$BIN" --weights "$TMP" --layers 1 --tokens 262144
@@ -47,23 +52,121 @@ expect_rc 74 "max-tokens-gt1-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --
 expect_rc 74 "bench-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --bench --tokens 2,100
 expect_rc 74 "max-tokens-and-bench-loader" "$BIN" --weights "$TMP" --layers 60 --max-tokens 3 --bench --tokens 2
 
-# 5. Missing shard file (rc=74)
+# 5. Safetensors shard loader negative controls (rc=74)
 expect_rc 74 "missing-shard" "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 --tokens 2
-
-# 6. Directory instead of regular file (rc=74)
 expect_rc 74 "dir-as-shard" "$BIN" --shard1 "$TMP" --layers 1 --tokens 2
-
-# 7. Truncated file (< 16 bytes) (rc=74)
 printf 'short' > "$TMP/tiny.safetensors"
 expect_rc 74 "tiny-file" "$BIN" --shard1 "$TMP/tiny.safetensors" --layers 1 --tokens 2
-
-# 8. Bad magic / wrong header_len on >= 16 byte file (rc=74)
 printf '\010\000\000\000\000\000\000\000NOTJSON!' > "$TMP/badhdr.safetensors"
 expect_rc 74 "bad-header" "$BIN" --shard1 "$TMP/badhdr.safetensors" --layers 1 --tokens 2
-
-# 9. Truncated weights directory with valid-looking tiny shard (rc=74)
 cp "$TMP/badhdr.safetensors" "$TMP/model-00001-of-00002.safetensors"
 cp "$TMP/badhdr.safetensors" "$TMP/model-00002-of-00002.safetensors"
 expect_rc 74 "weights-dir-truncated" "$BIN" --weights "$TMP" --layers 1 --tokens 2
 
-printf 'CLI_LOADER_CHECKS=PASS cases=19 ldd=not_a_dynamic_executable\n'
+# 6. Build synthetic logits + valid/malformed G4V1 vocab fixtures for real execution tests
+python3 - "$TMP" <<'PY'
+import json, os, struct, sys
+
+d = sys.argv[1]
+
+# 64 float32 logits: clear argmax at 7 (5.0), close competitors at 3 (4.8), 11 (4.6), 19 (4.5)
+logits = [0.0] * 64
+logits[7] = 5.0
+logits[3] = 4.8
+logits[11] = 4.6
+logits[19] = 4.5
+with open(os.path.join(d, "logits.f32"), "wb") as f:
+    f.write(struct.pack("<64f", *logits))
+
+# Tiny tokenizer.json for tools/build_vocab.py end-to-end test
+tok = {
+    "model": {
+        "vocab": {
+            "<pad>": 0,
+            "\u2581alpha": 3,
+            "\u2581\u062d\u062f\u064a\u062f": 7,
+            "\u2581beta": 11,
+            "<0x21>": 19,
+        }
+    },
+    "added_tokens": []
+}
+with open(os.path.join(d, "tok.json"), "w", encoding="utf-8") as f:
+    json.dump(tok, f)
+
+# Malformed / truncated G4V1 vocab fixtures
+with open(os.path.join(d, "v_short.g4v"), "wb") as f:
+    f.write(b"G4V1\x01\x00\x00\x00")
+with open(os.path.join(d, "v_badmagic.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"BAD!", 1, 1, 1) + struct.pack("<II", 0, 1) + b"a")
+with open(os.path.join(d, "v_badver.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 2, 1, 1) + struct.pack("<II", 0, 1) + b"a")
+with open(os.path.join(d, "v_zero.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 1, 0, 0))
+with open(os.path.join(d, "v_trunc_idx.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 1, 4, 4) + b"\x00" * 8)
+with open(os.path.join(d, "v_trunc_pool.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 1, 1, 10) + struct.pack("<II", 0, 5) + b"hi")
+with open(os.path.join(d, "v_oob_off.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 1, 1, 4) + struct.pack("<II", 5, 1) + b"abcd")
+with open(os.path.join(d, "v_oob_len.g4v"), "wb") as f:
+    f.write(struct.pack("<4sIII", b"G4V1", 1, 1, 4) + struct.pack("<II", 2, 3) + b"abcd")
+PY
+
+# 7. --temp 0 determinism (always argmax = 7)
+t0_a="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 6)"
+t0_b="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0.0 --max-tokens 6)"
+want_t0="$(printf 'next_token_id=7\nnext_token_id=7\nnext_token_id=7\nnext_token_id=7\nnext_token_id=7\nnext_token_id=7')"
+if [ "$t0_a" != "$want_t0" ] || [ "$t0_a" != "$t0_b" ]; then
+    printf 'FAIL temp0 determinism:\n%s\n' "$t0_a" >&2
+    exit 1
+fi
+
+# 8. --temp 1.0 --seed 42 reproducibility & divergence from seed 99 and greedy
+s42_a="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --seed 42 --max-tokens 16)"
+s42_b="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --seed 42 --max-tokens 16)"
+s99="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --seed 99 --max-tokens 16)"
+t0_16="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 16)"
+if [ "$s42_a" != "$s42_b" ]; then
+    printf 'FAIL temp1 seed42 not reproducible\n' >&2
+    exit 1
+fi
+if [ "$s42_a" = "$s99" ]; then
+    printf 'FAIL temp1 seed42 == seed99\n' >&2
+    exit 1
+fi
+if [ "$s42_a" = "$t0_16" ]; then
+    printf 'FAIL temp1 seed42 collapsed to greedy argmax\n' >&2
+    exit 1
+fi
+
+# 9. --temp 1.0 without --seed exercises sys_getrandom
+rand_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --max-tokens 1)"
+case "$rand_out" in
+    next_token_id=*) ;;
+    *) printf 'FAIL getrandom sampling output: %s\n' "$rand_out" >&2; exit 1 ;;
+esac
+
+# 10. --vocab positive test via tools/build_vocab.py (decodes Arabic UTF-8 token id 7 -> " حديد")
+python3 tools/build_vocab.py "$TMP/tok.json" "$TMP/tok.g4v" >/dev/null
+"$BIN" --logits-in "$TMP/logits.f32" --temp 0 --vocab "$TMP/tok.g4v" --max-tokens 2 > "$TMP/decoded.txt"
+python3 - "$TMP/decoded.txt" <<'PY'
+import sys
+got = open(sys.argv[1], "rb").read()
+want = " \u062d\u062f\u064a\u062f \u062d\u062f\u064a\u062f".encode("utf-8")
+assert got == want, f"decoded mismatch: {got!r} != {want!r}"
+PY
+
+# 11. --vocab negative controls (all must fail fast with rc=74)
+expect_rc 74 "vocab-missing" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/missing.g4v"
+expect_rc 74 "vocab-dir" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP"
+expect_rc 74 "vocab-short" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_short.g4v"
+expect_rc 74 "vocab-badmagic" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_badmagic.g4v"
+expect_rc 74 "vocab-badver" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_badver.g4v"
+expect_rc 74 "vocab-zero" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_zero.g4v"
+expect_rc 74 "vocab-trunc-idx" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_trunc_idx.g4v"
+expect_rc 74 "vocab-trunc-pool" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_trunc_pool.g4v"
+expect_rc 74 "vocab-oob-off" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_oob_off.g4v"
+expect_rc 74 "vocab-oob-len" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_oob_len.g4v"
+
+printf 'CLI_LOADER_CHECKS=PASS cases=38 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS ldd=not_a_dynamic_executable\n'
