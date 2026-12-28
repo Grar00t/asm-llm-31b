@@ -58,7 +58,7 @@ Example `./build/g4-run --info` output:
 
 ```text
 =================================================================
-  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)
+  gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)
 =================================================================
   elf_bytes : 38208
   isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)
