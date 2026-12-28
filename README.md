@@ -1,39 +1,108 @@
-# asm-llm-31b
+<div align="center">
 
-Standalone static x86-64 ELF binaries (`build/g4-run`, `g4_layer0`, `g4_layer_full`, `g4_forward`) for 60-layer 31B BF16 transformer inference with zero dynamic library dependencies (no libc, no BLAS, no Python runtime in the inference binary; raw Linux syscalls via `open`/`fstat`/`mmap`/`read`/`write`/`clock_gettime`/`getrandom`/`exit`).
-
-## Verified Build & Numerical Receipts (`make test`)
-
-| Kernel / Test | Result / Metric | Size (bytes) |
-| --- | --- | --- |
-| `build/g4-run` | Static ELF CLI runner (60-layer dispatch, `--max-tokens`, `--temp`/`--seed` xorshift64*, `--vocab` G4V1 UTF-8 decoder, `--bench`) | 30,144 |
-| `g4_layer0` | Static ELF | 12,432 |
-| `g4_layer_full` | Static ELF | 12,872 |
-| `g4_forward` | Static ELF | 22,152 |
-| `BF16_EXHAUSTIVE_65536` | PASS (`flushed=256`, `preserved=65280`, `min_norm=0x00800000`) | — |
-| `X87_POW2_THETA_1E6` | PASS (`hd512_j0=1`, `hd512_j63=0.0333762467`, `max_rel=5.474e-08`) | — |
-| `CLI_LOADER_CHECKS` | PASS (`50/50` cases, `temp0=deterministic`, `temp1_seed42=reproducible`, `vocab_utf8=PASS`, `encode_pipe=PASS`, `ldd=not_a_dynamic_executable`) | — |
-
-## Quick Start
-
-```bash
-make test
+```text
+   __ _ ___ _ __ ___        | | |_ __ ___        _____ _ _
+  / _` / __| '_ ` _ \ _____ | | | '_ ` _ \ _____|___ / / | |__
+ | (_| \__ \ | | | | |_____|| | | | | | | |_____| |_ \ | | '_ \
+  \__,_|___/_| |_| |_|      |_|_|_| |_| |_|     |___/_|_|_.__/
 ```
 
-## End-to-End Text-In -> Text-Out Pipeline
+**Bare-metal x86-64 assembly inference for a 60-layer 31B BF16 transformer (Gemma 4 31B layout).**
+
+`31,048 B static ELF` · `0 libc / 0 .so` · `60 layers (50 sliding + 10 full)` · `52/52 CLI & loader tests` · `bit-exact L0`
+
+</div>
+
+---
+
+## Why this exists
+
+- **Zero runtime stack**: `build/g4-run` is a `31,048`-byte static x86-64 ELF (`-nostdlib -static -no-pie`). `ldd` reports `not a dynamic executable` — no `libc`, no `libm`, no BLAS, no OpenMP, no Python runtime in the inference binary.
+- **Direct syscall + `mmap` execution**: maps `62.5 GB` of raw BF16 `.safetensors` shards in place via Linux syscalls (`open`, `fstat`, `mmap`, `read`, `write`, `clock_gettime`, `getrandom`, `exit`), widening BF16 rows into AVX2/FMA registers with pre-FMA `exp == 0` flushing (`-0.0` and subnormals -> `+0.0`).
+- **Auditable to the last instruction**: every layer offset, RoPE frequency (`1e4/256` sliding, proportional `1e6/512` for `j < 64` full), `k=v` separate `v` norm, top-64 softmax sampler (`xorshift64*`), and `G4V1` UTF-8 decoder is explicit assembly with reproducible unit and fail-fast tests.
+
+## Pipeline Architecture
+
+```text
+  UTF-8 Text (EN / AR / ...)
+        |
+        v
+  tools/build_vocab.py --encode   (stdlib Python BPE + byte fallback)
+        |
+        |  packed uint32 LE token IDs (pipe / stdin)
+        v
+  +-------------------------------------------------------------------+
+  |  build/g4-run  (31,048 B static x86-64 ELF, zero libc / zero .so) |
+  |                                                                   |
+  |  sys_open + sys_fstat + sys_mmap(PROT_READ, MAP_PRIVATE)          |
+  |    -> strict safetensors header/bounds check (fail-fast rc=74)    |
+  |    -> 60-layer dispatch: AVX2/FMA matmul/RMSNorm + x87 RoPE/GeGLU |
+  |    -> greedy (--temp 0) or top-64 softmax + xorshift64* (--temp)  |
+  |    -> optional flat G4V1 mmap table (--vocab) via sys_write       |
+  +-------------------------------------------------------------------+
+        |
+        v
+  UTF-8 Text Stream (or next_token_id=<id> fallback)
+```
+
+## Quickstart
 
 ```bash
-# 1. Build the flat G4V1 binary vocab table once from tokenizer.json
+make clean && make test
+./build/g4-run --info
+```
+
+Example `./build/g4-run --info` output:
+
+```text
+=================================================================
+  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)
+=================================================================
+  elf_bytes : 31048
+  isa       : x86-64 AVX2 + FMA + x87 (raw Linux syscalls)
+  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)
+  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)
+  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)
+  sampler   : greedy (--temp 0) | top-64 softmax + xorshift64*
+  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)
+=================================================================
+```
+
+## One-Liners (English & Arabic UTF-8)
+
+```bash
+# 0. Build flat G4V1 binary vocab table once from tokenizer.json
 python3 tools/build_vocab.py /path/to/tokenizer.json vocab.g4v
 
-# 2. Full text-in -> text-out pipe (greedy or temperature-sampled UTF-8 stream)
+# 1. English text-in -> text-out (greedy autoregressive loop)
 python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "The capital of Saudi Arabia is" \
   | ./build/g4-run --weights /path/to/shards --vocab vocab.g4v --max-tokens 8 --temp 0
 
-# Reproducible sampling (top-64 softmax + xorshift64*; omit --seed for sys_getrandom)
-python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "The capital of Saudi Arabia is" \
+# 2. Arabic UTF-8 text-in -> text-out via stdin (reproducible temperature sampling)
+printf '%s' 'عاصمة المملكة العربية السعودية هي' \
+  | python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos - \
   | ./build/g4-run --weights /path/to/shards --vocab vocab.g4v --max-tokens 8 --temp 0.8 --seed 42
 
-# Timed benchmark pass (binary_bytes, mmap_bytes, elapsed_ms, tok_per_sec)
+# 3. Timed benchmark pass (binary_bytes, mmap_bytes, elapsed_ms, tok_per_sec)
 ./build/g4-run --weights /path/to/shards --layers 1 --tokens 2,100,500,1000 --bench --quiet
 ```
+
+## Verified Build, Numerical & Benchmark Receipts
+
+| Artifact / Check | Verified Result | Size (bytes) |
+| --- | --- | ---: |
+| `build/g4-run` | Static ELF (`ldd`: `not a dynamic executable`), 60-layer CLI + sampler + `G4V1` | 31,048 |
+| `g4_layer0/g4_layer0` | Static ELF (embeddings + sliding layer 0) | 12,432 |
+| `g4_layer_full/g4_layer_full` | Static ELF (standalone full-attention layer 5 / 59, `k=v`, prop RoPE) | 12,872 |
+| `g4_forward/g4_forward` | Static ELF (minimal 60-layer forward pass) | 22,152 |
+| `BF16_EXHAUSTIVE_65536` | `PASS` (`flushed=256`, `preserved=65280`, `min_norm=0x00800000`) | — |
+| `X87_POW2_THETA_1E6` | `PASS` (`hd512_j0=1`, `hd512_j63=0.0333762467`, `max_rel=5.474e-08`) | — |
+| `CLI_LOADER_CHECKS` | `PASS` (`52/52` cases: `--temp 0`, `--temp 1.0 --seed 42`, `--vocab`, `--encode` pipe, `--info`, `ldd`) | — |
+| Layer 0 parity (`g4-run` vs `g4_layer0`) | `BIT_EXACT_MATCH_L0=PASS` (`cmp` across `86,016` bytes; `cos=1.000000000000`, `rmse=1.242e-07` vs float64) | — |
+| Layer 5 full-attention unit check | `cos=1.000000000000`, `rmse/rms=9.082e-08`, `max_abs=7.629e-06` (`2 ULP` at `+72.00613`) | — |
+| Full 60-layer pass (`g4_forward`) | Logits relative error `8.96e-07`, identical top-5 IDs & logits vs reference | — |
+| Live `--bench` (L0, 4 tokens, warm cache) | `mmap_bytes=62546338248`, `elapsed_ms=269`, `tok_per_sec=14.84` | — |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -82,6 +82,8 @@ i_exp_mask: .long 0x7F800000
 
 opt_help1:    .asciz "-h"
 opt_help2:    .asciz "--help"
+opt_info:     .asciz "--info"
+opt_version:  .asciz "--version"
 opt_weights:  .asciz "--weights"
 opt_shard1:   .asciz "--shard1"
 opt_shard2:   .asciz "--shard2"
@@ -100,7 +102,9 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab FILE] [--bench] [--out FILE] [--quiet]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab FILE] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
+MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + x87 (raw Linux syscalls)\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  sampler   : greedy (--temp 0) | top-64 softmax + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
 MSG m_badfmt, "error: invalid or truncated safetensors/vocab/logits file (failed magic/header/bounds check)\n"
@@ -211,6 +215,17 @@ _start:
     call streq
     test eax, eax
     jnz show_help
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_info]
+    call streq
+    test eax, eax
+    jnz show_info
+    mov rdi, rbx
+    lea rsi, [rip+opt_version]
+    call streq
+    test eax, eax
+    jnz show_info
 
     mov rdi, rbx
     lea rsi, [rip+opt_quiet1]
@@ -778,6 +793,23 @@ _start:
 
 show_help:
     SAY 1, m_usage
+    xor edi, edi
+    jmp exit
+show_info:
+    SAY 1, m_info1
+    mov eax, SYS_STAT
+    lea rdi, [rip+p_self_exe]
+    lea rsi, [rip+statb]
+    syscall
+    xor edx, edx
+    test rax, rax
+    jnz .Lsi_num
+    mov rdx, [rip+statb+STAT_SIZE_OFF]
+.Lsi_num:
+    mov edi, 1
+    mov rax, rdx
+    call write_num_fd
+    SAY 1, m_info2
     xor edi, edi
     jmp exit
 arg_fail:

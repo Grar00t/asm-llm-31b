@@ -26,8 +26,18 @@ case "$ldd_out" in
     *) printf 'FAIL ldd-static: unexpected output: %s\n' "$ldd_out" >&2; exit 1 ;;
 esac
 
-# 1. --help returns 0
+# 1. --help, --info, --version return 0
 expect_rc 0 "help" "$BIN" --help
+info_out="$("$BIN" --info)"
+ver_out="$("$BIN" --version)"
+if [ "$info_out" != "$ver_out" ]; then
+    printf 'FAIL info != version\n' >&2
+    exit 1
+fi
+case "$info_out" in
+    *"elf_bytes :"*"AVX2"*"G4V1"*) ;;
+    *) printf 'FAIL info content:\n%s\n' "$info_out" >&2; exit 1 ;;
+esac
 
 # 2. CLI validation (rc=64)
 expect_rc 64 "no-args" "$BIN"
@@ -260,4 +270,4 @@ expect_rc 1 "encode-empty-stdin" sh -c 'printf "" | python3 tools/build_vocab.py
 expect_rc 1 "decode-truncated-g4v" python3 tools/build_vocab.py --decode "$TMP/v_short.g4v" --ids 0
 expect_rc 1 "decode-oob-id" python3 tools/build_vocab.py --decode "$TMP/tok.g4v" --ids 999
 
-printf 'CLI_LOADER_CHECKS=PASS cases=50 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS ldd=not_a_dynamic_executable\n'
+printf 'CLI_LOADER_CHECKS=PASS cases=52 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS info=PASS ldd=not_a_dynamic_executable\n'
