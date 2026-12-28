@@ -15,6 +15,7 @@ G4V1 binary format (little-endian):
 """
 import json
 import re
+import signal
 import struct
 import sys
 
@@ -324,6 +325,7 @@ def cmd_decode(args: list) -> int:
 
 
 def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help"):
         sys.stderr.write(

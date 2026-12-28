@@ -234,7 +234,17 @@ want = " \u062d\u062f\u064a\u062f".encode("utf-8")
 assert got == want, f"AR roundtrip mismatch: {got!r} != {want!r}"
 PY
 
-# Pipe uint32 LE directly into build/g4-run for both English and Arabic input
+# Pipe uint32 LE directly into build/g4-run:
+#  (a) stdin-token consumption check (reaches shard loader rc=74, NOT bad_tokens rc=65)
+rc=0
+python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos " alpha" \
+    | "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 74 ] || { printf 'FAIL pipe-stdin-en: expected rc=74 got=%d\n' "$rc" >&2; exit 1; }
+rc=0
+printf ' \330\255\330\257\331\212\330\257' | python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos - \
+    | "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 74 ] || { printf 'FAIL pipe-stdin-ar: expected rc=74 got=%d\n' "$rc" >&2; exit 1; }
+#  (b) --logits-in + --vocab end-to-end UTF-8 output check for both English and Arabic pipes
 python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos " alpha" \
     | "$BIN" --logits-in "$TMP/logits.f32" --temp 0 --vocab "$TMP/tok.g4v" --max-tokens 2 > "$TMP/pipe_en.txt"
 printf ' \330\255\330\257\331\212\330\257' | python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos - \
@@ -250,4 +260,4 @@ expect_rc 1 "encode-empty-stdin" sh -c 'printf "" | python3 tools/build_vocab.py
 expect_rc 1 "decode-truncated-g4v" python3 tools/build_vocab.py --decode "$TMP/v_short.g4v" --ids 0
 expect_rc 1 "decode-oob-id" python3 tools/build_vocab.py --decode "$TMP/tok.g4v" --ids 999
 
-printf 'CLI_LOADER_CHECKS=PASS cases=48 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS ldd=not_a_dynamic_executable\n'
+printf 'CLI_LOADER_CHECKS=PASS cases=50 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS ldd=not_a_dynamic_executable\n'

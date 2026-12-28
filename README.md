@@ -12,7 +12,7 @@ Standalone static x86-64 ELF binaries (`build/g4-run`, `g4_layer0`, `g4_layer_fu
 | `g4_forward` | Static ELF | 22,152 |
 | `BF16_EXHAUSTIVE_65536` | PASS (`flushed=256`, `preserved=65280`, `min_norm=0x00800000`) | — |
 | `X87_POW2_THETA_1E6` | PASS (`hd512_j0=1`, `hd512_j63=0.0333762467`, `max_rel=5.474e-08`) | — |
-| `CLI_LOADER_CHECKS` | PASS (`48/48` cases, `temp0=deterministic`, `temp1_seed42=reproducible`, `vocab_utf8=PASS`, `encode_pipe=PASS`, `ldd=not_a_dynamic_executable`) | — |
+| `CLI_LOADER_CHECKS` | PASS (`50/50` cases, `temp0=deterministic`, `temp1_seed42=reproducible`, `vocab_utf8=PASS`, `encode_pipe=PASS`, `ldd=not_a_dynamic_executable`) | — |
 
 ## Quick Start
 
