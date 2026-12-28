@@ -50,6 +50,9 @@ expect_rc 64 "max-tokens-partial-layers" "$BIN" --weights "$TMP" --layers 1 --ma
 expect_rc 64 "temp-neg" "$BIN" --weights "$TMP" --temp -0.5 --tokens 2
 expect_rc 64 "temp-alpha" "$BIN" --weights "$TMP" --temp abc --tokens 2
 expect_rc 64 "temp-dot-only" "$BIN" --weights "$TMP" --temp . --tokens 2
+expect_rc 64 "topk-0" "$BIN" --weights "$TMP" --top-k 0 --tokens 2
+expect_rc 64 "topk-65" "$BIN" --weights "$TMP" --top-k 65 --tokens 2
+expect_rc 64 "topk-alpha" "$BIN" --weights "$TMP" --top-k abc --tokens 2
 expect_rc 64 "seed-alpha" "$BIN" --weights "$TMP" --seed notnum --tokens 2
 
 # 3. Token validation (rc=65)
@@ -61,6 +64,8 @@ expect_rc 65 "token-non-numeric" "$BIN" --weights "$TMP" --layers 1 --tokens abc
 expect_rc 74 "max-tokens-gt1-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --shard2 "$TMP/nope2.safetensors" --layers 60 --max-tokens 4 --tokens 2,100
 expect_rc 74 "bench-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --bench --tokens 2,100
 expect_rc 74 "max-tokens-and-bench-loader" "$BIN" --weights "$TMP" --layers 60 --max-tokens 3 --bench --tokens 2
+expect_rc 74 "low-mem-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --low-mem --tokens 2,100
+expect_rc 74 "topk-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --top-k 16 --low-mem --tokens 2
 
 # 5. Safetensors shard loader negative controls (rc=74)
 expect_rc 74 "missing-shard" "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 --tokens 2
@@ -188,6 +193,22 @@ if [ "$s42_a" = "$t0_16" ]; then
     exit 1
 fi
 
+# 8b. --top-k 1 forces greedy argmax even at --temp 1.0; --top-k 2 restricts pool to {7, 3}
+tk1="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --seed 42 --top-k 1 --max-tokens 16)"
+if [ "$tk1" != "$t0_16" ]; then
+    printf 'FAIL top-k 1 did not match greedy argmax\n' >&2
+    exit 1
+fi
+tk2="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --seed 42 --top-k 2 --max-tokens 24)"
+python3 - "$tk2" <<'PY'
+import sys
+ids = [int(line.split("=")[1]) for line in sys.argv[1].strip().splitlines()]
+assert len(ids) == 24, f"expected 24 samples, got {len(ids)}"
+bad = set(ids) - {7, 3}
+assert not bad, f"top-k 2 sampled out-of-pool ids: {bad}"
+assert set(ids) == {7, 3}, f"top-k 2 did not sample both top-2 candidates: {set(ids)}"
+PY
+
 # 9. --temp 1.0 without --seed exercises sys_getrandom
 rand_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 1.0 --max-tokens 1)"
 case "$rand_out" in
@@ -282,4 +303,4 @@ if [ -z "$rss_kb" ] || [ "$rss_kb" -le 0 ]; then
     exit 1
 fi
 
-printf 'CLI_LOADER_CHECKS=PASS cases=54 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$rss_kb"
+printf 'CLI_LOADER_CHECKS=PASS cases=61 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$rss_kb"

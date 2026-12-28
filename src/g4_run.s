@@ -2,9 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--bench] [--out file] [--quiet]
-#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--seed U64] [--vocab file] [--out file]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--out file]
 #
 # Exit codes:
 #   0  = success
@@ -34,9 +34,12 @@
 .equ MODE_0644,     0x1A4
 .equ MAX_GEN_CAP,   1024
 .equ SYS_STAT,      4
+.equ SYS_MADVISE,   28
 .equ SYS_GETRUSAGE, 98
 .equ SYS_CLOCK_GET, 228
 .equ SYS_GETRANDOM, 318
+.equ MADV_SEQ,      2
+.equ MADV_DONTNEED, 4
 .equ CLOCK_MONO,    1
 .equ RUSAGE_SELF,   0
 .equ RU_MAXRSS_OFF, 32
@@ -100,9 +103,11 @@ opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
 opt_maxtok:   .asciz "--max-tokens"
 opt_temp:     .asciz "--temp"
+opt_topk:     .asciz "--top-k"
 opt_seed:     .asciz "--seed"
 opt_vocab:    .asciz "--vocab"
 opt_logitsin: .asciz "--logits-in"
+opt_lowmem:   .asciz "--low-mem"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
 opt_quiet1:   .asciz "-q"
@@ -111,7 +116,7 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab FILE] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
@@ -175,6 +180,8 @@ t0_ns:      .skip 8
 tsbuf:      .skip 16
 temp_f32:   .skip 8
 temp_pos:   .skip 8
+top_k:      .skip 8
+low_mem:    .skip 8
 seed_given: .skip 8
 prng_state: .skip 8
 p_vocab:    .skip 8
@@ -210,6 +217,7 @@ c_sin:      .skip 8
 _start:
     mov qword ptr [rip+nlayers], 60
     mov qword ptr [rip+max_tokens], 1
+    mov qword ptr [rip+top_k], TOPK
     mov qword ptr [rip+out_fd], -1
     mov r12, [rsp]                  # r12 = argc
     lea r13, [rsp+8]                # r13 = argv
@@ -298,6 +306,12 @@ _start:
     jnz .Lopt_temp
 
     mov rdi, rbx
+    lea rsi, [rip+opt_topk]
+    call streq
+    test eax, eax
+    jnz .Lopt_topk
+
+    mov rdi, rbx
     lea rsi, [rip+opt_seed]
     call streq
     test eax, eax
@@ -314,6 +328,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_logitsin
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_lowmem]
+    call streq
+    test eax, eax
+    jnz .Lopt_lowmem
 
     mov rdi, rbx
     lea rsi, [rip+opt_bench]
@@ -433,6 +453,22 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_topk:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    test eax, eax
+    jz arg_fail
+    cmp eax, TOPK
+    ja arg_fail
+    mov [rip+top_k], rax
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_seed:
     inc r14
     cmp r14, r12
@@ -461,6 +497,11 @@ _start:
     jae arg_fail
     mov rax, [r13+r14*8]
     mov [rip+p_logitsin], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_lowmem:
+    mov qword ptr [rip+low_mem], 1
     inc r14
     jmp .Larg_loop
 
@@ -675,6 +716,10 @@ _start:
     lea rax, [rip+layer_table]
     add r12, rax
     call layer
+    cmp qword ptr [rip+low_mem], 0
+    je .Llayer_next
+    call release_layer_pages
+.Llayer_next:
     inc r15
     cmp r15, [rip+nlayers]
     jb .Llayer_loop
@@ -1139,8 +1184,8 @@ select_token_from_logits:
     cmp qword ptr [rip+temp_pos], 0
     je .Lsm_ret
 
-    # K = min(TOPK, count) in r15
-    mov r15, TOPK
+    # K = min(top_k, count) in r15
+    mov r15, [rip+top_k]
     cmp r12, r15
     jae .Lsm_k_ok
     mov r15, r12
@@ -1411,11 +1456,55 @@ map_and_validate_shard:
     mov [rdx+r12*8], rax
     lea rdx, [rip+size]
     mov [rdx+r12*8], r15
+
+    # Hint kernel for sequential shard streaming: madvise(base, size, MADV_SEQUENTIAL)
+    mov rdi, rax
+    mov rsi, r15
+    mov edx, MADV_SEQ
+    mov eax, SYS_MADVISE
+    syscall
+
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
+    ret
+
+# release_layer_pages(r12 = layer_table record): madvise(MADV_DONTNEED) on interior full pages of layer weights
+release_layer_pages:
+    push rbx
+    # Shard 0 span: start=[r12+17*8], end=[r12+15*8]
+    mov rdi, [rip+base]
+    mov rax, [r12+17*8]
+    mov rdx, [r12+15*8]
+    call madvise_dontneed_span
+    # Shard 1 span: start=[r12+18*8], end=[r12+16*8]
+    mov rdi, [rip+base+8]
+    mov rax, [r12+18*8]
+    mov rdx, [r12+16*8]
+    call madvise_dontneed_span
+    pop rbx
+    ret
+
+# madvise_dontneed_span(rdi=base, rax=start_off, rdx=end_off)
+madvise_dontneed_span:
+    test rdi, rdi
+    jz .Lmdn_ret
+    cmp rdx, rax
+    jbe .Lmdn_ret
+    add rax, 4095                   # round start UP to 4096-byte page boundary
+    and rax, -4096
+    and rdx, -4096                  # round end DOWN to 4096-byte page boundary
+    cmp rdx, rax
+    jbe .Lmdn_ret
+    add rdi, rax                    # addr = base + page_start
+    mov rsi, rdx
+    sub rsi, rax                    # len  = page_end - page_start
+    mov edx, MADV_DONTNEED
+    mov eax, SYS_MADVISE
+    syscall
+.Lmdn_ret:
     ret
 
 .Lmap_close_io:

@@ -1,4 +1,4 @@
-.PHONY: all test clean
+.PHONY: all test verify clean
 
 CC ?= cc
 
@@ -9,7 +9,8 @@ all: build/g4-run
 
 build/g4-run: src/g4_run.s g4_forward/g4_table.s
 	@mkdir -p build
-	$(CC) -nostdlib -static -no-pie -Wl,--build-id=none,-z,noexecstack -Ig4_forward -o $@ src/g4_run.s
+	$(CC) -c -Ig4_forward src/g4_run.s -o build/g4_run.o
+	$(CC) -nostdlib -static -no-pie -Wl,--build-id=none,-z,noexecstack -o $@ build/g4_run.o
 
 tests/test_bf16_flush: tests/test_bf16_flush.c
 	$(CC) -std=c11 -O2 -mavx2 -Wall -Wextra -Wpedantic -Werror $< -o $@
@@ -27,6 +28,20 @@ test: all tests/test_bf16_flush tests/test_x87_pow2
 		fi; \
 		printf "STATIC_ELF_OK %s bytes=%s\n" "$$bin" "$$(wc -c < "$$bin")"; \
 	done
+
+verify:
+	$(MAKE) clean
+	$(MAKE) test
+	@ldd_out="$$(ldd ./build/g4-run 2>&1 || true)"; \
+	case "$$ldd_out" in *"not a dynamic executable"*) ;; *) echo "FAIL ldd: $$ldd_out" >&2; exit 1 ;; esac; \
+	sha1="$$(sha256sum build/g4-run | awk '{print $$1}')"; \
+	$(MAKE) clean >/dev/null; \
+	$(MAKE) all >/dev/null; \
+	sha2="$$(sha256sum build/g4-run | awk '{print $$1}')"; \
+	if [ "$$sha1" != "$$sha2" ]; then \
+		echo "FAIL non-reproducible build: $$sha1 != $$sha2" >&2; exit 1; \
+	fi; \
+	printf "REPRODUCIBLE_ELF=PASS sha256=%s bytes=%s ldd=not_a_dynamic_executable\n" "$$sha1" "$$(wc -c < build/g4-run)"
 
 clean:
 	$(MAKE) -C g4_layer0 clean
