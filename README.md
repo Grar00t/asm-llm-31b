@@ -19,7 +19,7 @@
 
 - **Zero runtime stack**: `build/g4-run` is a `38,208`-byte bit-for-bit reproducible static x86-64 ELF (`10,262 B` `.text`, `-nostdlib -static -no-pie`, verified via `make verify`). `ldd` reports `not a dynamic executable` — no `libc`, no `libm`, no `libpthread`, no BLAS, no OpenMP, no Python runtime in the inference binary.
 - **62.5 GB model in 3.62 GB RAM**: maps raw BF16 `.safetensors` shards in `31 µs` via Linux syscalls (`open`, `fstat`, `mmap`, `madvise`, `clone`, `futex`, `sched_getaffinity`, `read`, `write`, `clock_gettime`, `getrusage`, `getrandom`, `exit_group`), evicting each completed layer with `--low-mem` (`MADV_DONTNEED`) so all 60 layers run on a 16 GB RAM host (`peak_rss_kb=3,800,704`).
-- **Auditable bare-metal forensics**: run `make xray` (no 62 GB download needed) to inspect `ldd`, ELF segments, and the exact AVX2/FMA `bf16_to_f32` + `dot` disassembly, or read [AUTOPSY.md](AUTOPSY.md) for the 5 traps hidden in the safetensors bytes.
+- **Zero-download inspection**: run `make xray` (no 62 GB download needed) to inspect `ldd`, ELF segments, and the exact AVX2/FMA `bf16_to_f32` + `dot` disassembly, or read [AUTOPSY.md](AUTOPSY.md) for the 5 layout details found in the safetensors bytes.
 
 ## Pipeline Architecture
 
@@ -82,7 +82,7 @@ python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة 
 
 - Output: ` الرياض.` (greedy 60-layer decode across all `62.5 GB` BF16 weights)
 - Telemetry (`4` tokens before `--stop-id`): `mmap_bytes=62546338248`, **`peak_rss_kb=3800704` (`3.62 GB` RAM)**, `threads=12`, `elapsed_ms=299170` (`~836 MB/s` sustained streaming + AVX2/FMA compute).
-- Full 5-trap safetensors forensic breakdown: [AUTOPSY.md](AUTOPSY.md).
+- Full 5-point safetensors layout breakdown: [AUTOPSY.md](AUTOPSY.md).
 
 ## One-Liners (English & Arabic UTF-8)
 
