@@ -34,9 +34,18 @@
 .equ MODE_0644,     0x1A4
 .equ MAX_GEN_CAP,   1024
 .equ SYS_STAT,      4
+.equ SYS_GETRUSAGE, 98
 .equ SYS_CLOCK_GET, 228
 .equ SYS_GETRANDOM, 318
 .equ CLOCK_MONO,    1
+.equ RUSAGE_SELF,   0
+.equ RU_MAXRSS_OFF, 32
+.equ ISA_AVX,       1
+.equ ISA_AVX2,      2
+.equ ISA_FMA,       4
+.equ ISA_F16C,      8
+.equ ISA_OS_YMM,    16
+.equ ISA_REQUIRED,  31              # AVX | AVX2 | FMA | F16C | OS_YMM
 .equ TOPK,          64
 .equ VOCAB_MAGIC,   0x31563447      # "G4V1"
 .equ VOCAB_VER,     1
@@ -104,7 +113,12 @@ p_self_exe:   .asciz "/proc/self/exe"
 
 MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--seed U64] [--vocab FILE] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
-MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + x87 (raw Linux syscalls)\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  sampler   : greedy (--temp 0) | top-64 softmax + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
+MSG m_det_fma," fma="
+MSG m_det_f16," f16c="
+MSG m_det_ymm," os_ymm="
+MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  sampler   : greedy (--temp 0) | top-64 softmax + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_noisa,  "error: CPU missing required ISA (need AVX2 + FMA + F16C + OS YMM support)\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
 MSG m_badfmt, "error: invalid or truncated safetensors/vocab/logits file (failed magic/header/bounds check)\n"
@@ -117,6 +131,7 @@ MSG m_head,   "final norm + tied head (262144 x 5376, softcap 30)\n"
 MSG m_next,   "next_token_id="
 MSG m_bench1, "BENCH binary_bytes="
 MSG m_bench2, " mmap_bytes="
+MSG m_bench_r," peak_rss_kb="
 MSG m_bench3, " elapsed_ms="
 MSG m_bench4, " tok_per_sec="
 MSG m_dot,    "."
@@ -147,6 +162,8 @@ tokens:     .skip TMAX*4+4
 path1:      .skip PATH_CAP
 path2:      .skip PATH_CAP
 statb:      .skip 144
+rusage_buf: .skip 144
+isa_flags:  .skip 8
 numbuf:     .skip 24
 ntok:       .skip 8
 nlayers:    .skip 8
@@ -407,10 +424,10 @@ _start:
     call parse_nonneg_f32
     test eax, eax
     jz arg_fail
-    vmovss [rip+temp_f32], xmm0
-    vxorps xmm1, xmm1, xmm1
-    vucomiss xmm0, xmm1
-    seta al
+    mov eax, dword ptr [rip+scratch]
+    mov dword ptr [rip+temp_f32], eax
+    test eax, 0x7FFFFFFF            # non-zero positive IEEE-754 float32
+    setnz al
     movzx eax, al
     mov [rip+temp_pos], rax
     inc r14
@@ -462,6 +479,13 @@ _start:
     jmp .Larg_loop
 
 .Larg_done:
+    # Startup CPUID guard: fail cleanly (rc=72) instead of SIGILL if AVX2/FMA/F16C/OS_YMM missing
+    call detect_isa
+    mov rax, [rip+isa_flags]
+    and rax, ISA_REQUIRED
+    cmp rax, ISA_REQUIRED
+    jne isa_fail
+
     # Seed PRNG via sys_getrandom if --temp > 0 and --seed not given
     cmp qword ptr [rip+temp_pos], 0
     je .Lprng_ready
@@ -796,6 +820,7 @@ show_help:
     xor edi, edi
     jmp exit
 show_info:
+    call detect_isa
     SAY 1, m_info1
     mov eax, SYS_STAT
     lea rdi, [rip+p_self_exe]
@@ -810,7 +835,35 @@ show_info:
     mov rax, rdx
     call write_num_fd
     SAY 1, m_info2
+    mov rax, [rip+isa_flags]
+    shr rax, 1
+    and eax, 1
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_det_fma
+    mov rax, [rip+isa_flags]
+    shr rax, 2
+    and eax, 1
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_det_f16
+    mov rax, [rip+isa_flags]
+    shr rax, 3
+    and eax, 1
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_det_ymm
+    mov rax, [rip+isa_flags]
+    shr rax, 4
+    and eax, 1
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_info3
     xor edi, edi
+    jmp exit
+isa_fail:
+    SAY 2, m_noisa
+    mov edi, 72
     jmp exit
 arg_fail:
     SAY 2, m_argerr
@@ -1265,7 +1318,6 @@ parse_nonneg_f32:
     test ecx, ecx
     jz .Lpf_fail1
     fstp dword ptr [rip+scratch]
-    vmovss xmm0, [rip+scratch]
     mov eax, 1
     ret
 .Lpf_fail:
@@ -1540,6 +1592,57 @@ emit_output:
     pop rbx
     ret
 
+# detect_isa(): pure scalar CPUID (leaf 0, leaf 1, leaf 7 subleaf 0) + XGETBV(0)
+# Sets isa_flags bits: 0=AVX, 1=AVX2, 2=FMA, 3=F16C, 4=OS_YMM
+detect_isa:
+    push rbx
+    push r12
+    push r13
+    xor r12d, r12d                  # flags accumulator
+    xor eax, eax
+    cpuid
+    mov r13d, eax                   # max standard leaf
+    cmp r13d, 1
+    jb .Ldi_done
+    mov eax, 1
+    xor ecx, ecx
+    cpuid                           # ecx: bit 12=FMA, 27=OSXSAVE, 28=AVX, 29=F16C
+    test ecx, (1 << 28)
+    jz .Ldi_chk_fma
+    or r12d, ISA_AVX
+.Ldi_chk_fma:
+    test ecx, (1 << 12)
+    jz .Ldi_chk_f16c
+    or r12d, ISA_FMA
+.Ldi_chk_f16c:
+    test ecx, (1 << 29)
+    jz .Ldi_chk_osx
+    or r12d, ISA_F16C
+.Ldi_chk_osx:
+    test ecx, (1 << 27)
+    jz .Ldi_chk_leaf7
+    xor ecx, ecx
+    xgetbv                          # eax[2:1] == 0b11 means XMM+YMM state enabled by OS
+    and eax, 6
+    cmp eax, 6
+    jne .Ldi_chk_leaf7
+    or r12d, ISA_OS_YMM
+.Ldi_chk_leaf7:
+    cmp r13d, 7
+    jb .Ldi_done
+    mov eax, 7
+    xor ecx, ecx
+    cpuid                           # ebx bit 5 = AVX2
+    test ebx, (1 << 5)
+    jz .Ldi_done
+    or r12d, ISA_AVX2
+.Ldi_done:
+    mov [rip+isa_flags], r12
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 # now_ns() -> rax = CLOCK_MONOTONIC nanoseconds
 now_ns:
     mov eax, SYS_CLOCK_GET
@@ -1588,6 +1691,22 @@ emit_bench_report:
     SAY 1, m_bench2
     mov rax, [rip+size]
     add rax, [rip+size+8]
+    mov edi, 1
+    call write_num_fd
+
+    # peak_rss_kb via sys_getrusage(RUSAGE_SELF, &rusage_buf) -> ru_maxrss
+    SAY 1, m_bench_r
+    mov eax, SYS_GETRUSAGE
+    xor edi, edi                    # RUSAGE_SELF = 0
+    lea rsi, [rip+rusage_buf]
+    syscall
+    test rax, rax
+    jz .Lbr_rss_ok
+    xor eax, eax
+    jmp .Lbr_print_rss
+.Lbr_rss_ok:
+    mov rax, [rip+rusage_buf+RU_MAXRSS_OFF]
+.Lbr_print_rss:
     mov edi, 1
     call write_num_fd
 

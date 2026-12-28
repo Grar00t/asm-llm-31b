@@ -35,7 +35,7 @@ if [ "$info_out" != "$ver_out" ]; then
     exit 1
 fi
 case "$info_out" in
-    *"elf_bytes :"*"AVX2"*"G4V1"*) ;;
+    *"elf_bytes :"*"detected  : avx2=1 fma=1 f16c=1 os_ymm=1"*"G4V1"*) ;;
     *) printf 'FAIL info content:\n%s\n' "$info_out" >&2; exit 1 ;;
 esac
 
@@ -270,4 +270,16 @@ expect_rc 1 "encode-empty-stdin" sh -c 'printf "" | python3 tools/build_vocab.py
 expect_rc 1 "decode-truncated-g4v" python3 tools/build_vocab.py --decode "$TMP/v_short.g4v" --ids 0
 expect_rc 1 "decode-oob-id" python3 tools/build_vocab.py --decode "$TMP/tok.g4v" --ids 999
 
-printf 'CLI_LOADER_CHECKS=PASS cases=52 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS info=PASS ldd=not_a_dynamic_executable\n'
+# 14. Verify --bench prints binary_bytes, mmap_bytes, peak_rss_kb, elapsed_ms, tok_per_sec
+bench_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 2 --bench)"
+case "$bench_out" in
+    *"BENCH binary_bytes="*" mmap_bytes="*" peak_rss_kb="*" elapsed_ms="*" tok_per_sec="*) ;;
+    *) printf 'FAIL bench output missing peak_rss_kb:\n%s\n' "$bench_out" >&2; exit 1 ;;
+esac
+rss_kb="$(printf '%s\n' "$bench_out" | sed -n 's/.*peak_rss_kb=\([0-9][0-9]*\).*/\1/p')"
+if [ -z "$rss_kb" ] || [ "$rss_kb" -le 0 ]; then
+    printf 'FAIL peak_rss_kb not positive: [%s]\n' "$rss_kb" >&2
+    exit 1
+fi
+
+printf 'CLI_LOADER_CHECKS=PASS cases=54 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$rss_kb"
