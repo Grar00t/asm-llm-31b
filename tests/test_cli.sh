@@ -78,21 +78,59 @@ logits[19] = 4.5
 with open(os.path.join(d, "logits.f32"), "wb") as f:
     f.write(struct.pack("<64f", *logits))
 
-# Tiny tokenizer.json for tools/build_vocab.py end-to-end test
+# Tiny tokenizer.json with BPE merges for tools/build_vocab.py encode/decode tests
 tok = {
+    "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
     "model": {
+        "type": "BPE",
+        "byte_fallback": True,
+        "unk_token": "<unk>",
         "vocab": {
             "<pad>": 0,
-            "\u2581alpha": 3,
+            "<eos>": 1,
+            "<bos>": 2,
+            "<unk>": 3,
+            "a": 4,
+            "l": 5,
+            "p": 6,
             "\u2581\u062d\u062f\u064a\u062f": 7,
+            "h": 8,
+            "\u2581": 9,
+            "al": 10,
             "\u2581beta": 11,
+            "ph": 12,
+            "alp": 13,
+            "alph": 14,
+            "alpha": 15,
+            "\u2581alpha": 16,
+            "\u062d": 17,
+            "\u062f": 18,
             "<0x21>": 19,
-        }
+            "\u064a": 20,
+            "\u062d\u062f": 21,
+            "\u062d\u062f\u064a": 22,
+            "\u062d\u062f\u064a\u062f": 23,
+        },
+        "merges": [
+            ["a", "l"],
+            ["al", "p"],
+            ["alp", "h"],
+            ["alph", "a"],
+            ["\u2581", "alpha"],
+            ["\u062d", "\u062f"],
+            ["\u062d\u062f", "\u064a"],
+            ["\u062d\u062f\u064a", "\u062f"],
+            ["\u2581", "\u062d\u062f\u064a\u062f"],
+        ]
     },
-    "added_tokens": []
+    "added_tokens": [
+        {"id": 2, "content": "<bos>", "special": True}
+    ]
 }
 with open(os.path.join(d, "tok.json"), "w", encoding="utf-8") as f:
     json.dump(tok, f)
+with open(os.path.join(d, "bad_tok.json"), "w", encoding="utf-8") as f:
+    f.write("{not valid json")
 
 # Malformed / truncated G4V1 vocab fixtures
 with open(os.path.join(d, "v_short.g4v"), "wb") as f:
@@ -169,4 +207,47 @@ expect_rc 74 "vocab-trunc-pool" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$T
 expect_rc 74 "vocab-oob-off" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_oob_off.g4v"
 expect_rc 74 "vocab-oob-len" "$BIN" --logits-in "$TMP/logits.f32" --vocab "$TMP/v_oob_len.g4v"
 
-printf 'CLI_LOADER_CHECKS=PASS cases=38 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS ldd=not_a_dynamic_executable\n'
+# 12. tools/build_vocab.py --encode / --decode round-trip + pipe into build/g4-run (English & Arabic UTF-8)
+python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos " alpha" > "$TMP/en.u32"
+python3 - "$TMP/en.u32" <<'PY'
+import struct, sys
+raw = open(sys.argv[1], "rb").read()
+assert struct.unpack("<2I", raw) == (2, 16), f"unexpected EN ids: {raw!r}"
+PY
+en_dec="$(python3 tools/build_vocab.py --encode "$TMP/tok.json" " alpha" | python3 tools/build_vocab.py --decode "$TMP/tok.g4v")"
+if [ "$en_dec" != " alpha" ]; then
+    printf 'FAIL encode/decode EN: [%s]\n' "$en_dec" >&2
+    exit 1
+fi
+
+printf ' \330\255\330\257\331\212\330\257' | python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos - > "$TMP/ar.u32"
+python3 - "$TMP/ar.u32" <<'PY'
+import struct, sys
+raw = open(sys.argv[1], "rb").read()
+assert struct.unpack("<2I", raw) == (2, 7), f"unexpected AR ids: {raw!r}"
+PY
+printf ' \330\255\330\257\331\212\330\257' | python3 tools/build_vocab.py --encode "$TMP/tok.json" - | python3 tools/build_vocab.py --decode "$TMP/tok.g4v" > "$TMP/ar_dec.txt"
+python3 - "$TMP/ar_dec.txt" <<'PY'
+import sys
+got = open(sys.argv[1], "rb").read()
+want = " \u062d\u062f\u064a\u062f".encode("utf-8")
+assert got == want, f"AR roundtrip mismatch: {got!r} != {want!r}"
+PY
+
+# Pipe uint32 LE directly into build/g4-run for both English and Arabic input
+python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos " alpha" \
+    | "$BIN" --logits-in "$TMP/logits.f32" --temp 0 --vocab "$TMP/tok.g4v" --max-tokens 2 > "$TMP/pipe_en.txt"
+printf ' \330\255\330\257\331\212\330\257' | python3 tools/build_vocab.py --encode "$TMP/tok.json" --bos - \
+    | "$BIN" --logits-in "$TMP/logits.f32" --temp 0 --vocab "$TMP/tok.g4v" --max-tokens 2 > "$TMP/pipe_ar.txt"
+cmp "$TMP/pipe_en.txt" "$TMP/decoded.txt"
+cmp "$TMP/pipe_ar.txt" "$TMP/decoded.txt"
+
+# 13. Negative controls for build_vocab.py --encode and --decode
+expect_rc 1 "encode-missing-tok" python3 tools/build_vocab.py --encode "$TMP/nope.json" "alpha"
+expect_rc 1 "encode-bad-json" python3 tools/build_vocab.py --encode "$TMP/bad_tok.json" "alpha"
+expect_rc 1 "encode-empty-arg" python3 tools/build_vocab.py --encode "$TMP/tok.json" ""
+expect_rc 1 "encode-empty-stdin" sh -c 'printf "" | python3 tools/build_vocab.py --encode "$1" -' _ "$TMP/tok.json"
+expect_rc 1 "decode-truncated-g4v" python3 tools/build_vocab.py --decode "$TMP/v_short.g4v" --ids 0
+expect_rc 1 "decode-oob-id" python3 tools/build_vocab.py --decode "$TMP/tok.g4v" --ids 999
+
+printf 'CLI_LOADER_CHECKS=PASS cases=48 temp0=deterministic temp1_seed42=reproducible vocab_utf8=PASS encode_pipe=PASS ldd=not_a_dynamic_executable\n'
