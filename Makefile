@@ -7,7 +7,7 @@ all: build/g4-run
 	$(MAKE) -C g4_layer_full
 	$(MAKE) -C g4_forward
 
-build/g4-run: src/g4_run.s g4_forward/g4_table.s
+build/g4-run: src/g4_run.s g4_forward/g4_table.s g4_forward/g4_q4_table.s
 	@mkdir -p build
 	$(CC) -c -Ig4_forward src/g4_run.s -o build/g4_run.o
 	$(CC) -nostdlib -static -no-pie -Wl,--build-id=none,-z,noexecstack -o $@ build/g4_run.o

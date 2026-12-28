@@ -3,6 +3,7 @@
 #
 # Usage:
 #   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --q4 <file.g4q> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
 #   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
 #   g4-run --logits-in <file> [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
 #
@@ -13,6 +14,7 @@
 #   74 = shard I/O error, non-regular file, malformed safetensors header, or truncated tensor bounds
 .intel_syntax noprefix
 .include "g4_table.s"
+.include "g4_q4_table.s"
 
 .equ H,             5376
 .equ FF,            21504
@@ -103,6 +105,9 @@ i_4:        .long 4
 i_6:        .long 6
 i_exp_mask: .long 0x7F800000
 
+.balign 32
+q4_mask15:    .long 15,15,15,15,15,15,15,15
+
 opt_help1:    .asciz "-h"
 opt_help2:    .asciz "--help"
 opt_info:     .asciz "--info"
@@ -110,6 +115,7 @@ opt_version:  .asciz "--version"
 opt_weights:  .asciz "--weights"
 opt_shard1:   .asciz "--shard1"
 opt_shard2:   .asciz "--shard2"
+opt_q4:       .asciz "--q4"
 opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
 opt_maxtok:   .asciz "--max-tokens"
@@ -130,17 +136,17 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
 MSG m_det_f16," f16c="
 MSG m_det_ymm," os_ymm="
-MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
 MSG m_noisa,  "error: CPU missing required ISA (need AVX2 + FMA + F16C + OS YMM support)\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
-MSG m_badfmt, "error: invalid or truncated safetensors/vocab/logits file (failed magic/header/bounds check)\n"
+MSG m_badfmt, "error: invalid or truncated safetensors/q4/vocab/logits file (failed magic/header/bounds check)\n"
 MSG m_tok,    "error: need 1..32 token ids in 0..262143 (via --tokens or uint32 LE stdin)\n"
 MSG m_embed,  "embedding    262144 x 5376\n"
 MSG m_layer,  "layer "
@@ -171,6 +177,9 @@ att:        .skip TMAX*QMAX*4
 g:          .skip TMAX*FF*4
 u:          .skip TMAX*FF*4
 row:        .skip FF*4
+.balign 32
+xperm:      .skip TMAX*FF*4
+gsums:      .skip TMAX*336*4
 wvec:       .skip H*4
 logits:     .skip VOCAB*4
 cosS:       .skip TMAX*128*4
@@ -231,6 +240,11 @@ job_out:       .skip 8
 worker_mem:    .skip MAX_THREADS*8
 p_shard1:   .skip 8
 p_shard2:   .skip 8
+p_q4:       .skip 8
+q4_mode:    .skip 8
+p_table:    .skip 8
+embed_enc:  .skip 8
+final_norm_enc: .skip 8
 p_tokens:   .skip 8
 p_out:      .skip 8
 need_s1:    .skip 8
@@ -259,6 +273,12 @@ _start:
     mov qword ptr [rip+top_k], TOPK
     mov qword ptr [rip+nthreads], 1
     mov qword ptr [rip+out_fd], -1
+    lea rax, [rip + layer_table]
+    mov [rip+p_table], rax
+    movabs rax,  EMBED_ENC
+    mov [rip+embed_enc], rax
+    movabs rax,  FINAL_NORM_ENC
+    mov [rip+final_norm_enc], rax
     mov r12, [rsp]                  # r12 = argc
     lea r13, [rsp+8]                # r13 = argv
     mov r14d, 1                     # i = 1
@@ -320,6 +340,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_shard2
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_q4]
+    call streq
+    test eax, eax
+    jnz .Lopt_q4
 
     mov rdi, rbx
     lea rsi, [rip+opt_layers]
@@ -444,6 +470,16 @@ _start:
     jae arg_fail
     mov rax, [r13+r14*8]
     mov [rip+p_shard2], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_q4:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_q4], rax
+    mov qword ptr [rip+q4_mode], 1
     inc r14
     jmp .Larg_loop
 
@@ -650,8 +686,23 @@ _start:
     test rdi, rdi
     jnz run_logits_only
 
+    cmp qword ptr [rip+q4_mode], 0
+    je .Lchk_shard_src
+    cmp qword ptr [rip+p_shard1], 0
+    jne arg_fail
+    cmp qword ptr [rip+p_shard2], 0
+    jne arg_fail
+    lea rax, [rip+q4_layer_table]
+    mov [rip+p_table], rax
+    movabs rax, Q4_EMBED_ENC
+    mov [rip+embed_enc], rax
+    movabs rax, Q4_FINAL_NORM_ENC
+    mov [rip+final_norm_enc], rax
+    jmp .Lsrc_ok
+.Lchk_shard_src:
     cmp qword ptr [rip+p_shard1], 0
     je arg_fail
+.Lsrc_ok:
     cmp qword ptr [rip+max_tokens], 1
     jbe .Lchk_tok_src
     cmp qword ptr [rip+nlayers], 60
@@ -701,6 +752,8 @@ _start:
     jb .Lchk_tok
 
 .Ltokens_ready:
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lmap_q4
     # Pre-compute exact required byte extents for layers 0..nlayers-1
     movabs rax, EMBED_END
     mov [rip+need_s1], rax
@@ -708,7 +761,7 @@ _start:
     xor r15d, r15d
 .Lscan_ext:
     imul r12, r15, REC
-    lea rax, [rip+layer_table]
+    mov rax, [rip+p_table]
     add r12, rax
     mov rax, [r12+15*8]
     cmp rax, [rip+need_s1]
@@ -750,6 +803,12 @@ _start:
     mov rcx, [rip+need_s2]
     call map_and_validate_shard
 
+    jmp .Lshards_ok
+
+.Lmap_q4:
+    mov rdi, [rip+p_q4]
+    call map_and_validate_q4
+
 .Lshards_ok:
     # Spawn worker pool if --threads > 1
     call start_worker_pool
@@ -788,9 +847,11 @@ _start:
 .Lemb:
     lea rax, [rip+tokens]
     mov eax, [rax+r13*4]
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lemb_q4
     imul rax, rax, H*2
     mov r14, rax
-    movabs rax, EMBED_ENC
+    mov rax, [rip+embed_enc]
     call decode
     lea rsi, [rax+r14]
     imul rdi, r13, H*4
@@ -798,6 +859,19 @@ _start:
     add rdi, rcx
     mov ecx, H
     call bf16_to_f32
+    jmp .Lemb_scale
+.Lemb_q4:
+    imul rax, rax, 3024
+    mov r14, rax
+    mov rax, [rip+embed_enc]
+    call decode
+    lea rsi, [rax+r14]
+    imul rdi, r13, H*4
+    lea rcx, [rip+x]
+    add rdi, rcx
+    mov ecx, 84
+    call dequant_q4_row
+.Lemb_scale:
     imul rdi, r13, H*4
     lea rcx, [rip+x]
     add rdi, rcx
@@ -813,7 +887,7 @@ _start:
     xor r15d, r15d
 .Llayer_loop:
     imul r12, r15, REC
-    lea rax, [rip+layer_table]
+    mov rax, [rip+p_table]
     add r12, rax
     call layer
     cmp qword ptr [rip+low_mem], 0
@@ -845,13 +919,20 @@ _start:
     lea rax, [rip+x]
     add rsi, rax
     lea rdi, [rip+hbuf]
-    movabs rax, FINAL_NORM_ENC
+    mov rax, [rip+final_norm_enc]
     call decode
     mov rdx, rax
     mov ecx, H
     mov r8d, 1
     call rmsnorm_rows
-    movabs rax, EMBED_ENC
+    cmp qword ptr [rip+q4_mode], 0
+    je .Lhead_no_prep
+    lea rsi, [rip+hbuf]
+    mov ecx, H
+    mov edx, 1
+    call prep_q4_x
+.Lhead_no_prep:
+    mov rax, [rip+embed_enc]
     call decode
     cmp qword ptr [rip+nthreads], 1
     ja .Lhead_mt
@@ -1474,6 +1555,118 @@ parse_nonneg_f32:
 
 # ---- strict weight-file loader: sys_open + sys_fstat + sys_mmap + safetensors header check ----
 # map_and_validate_shard(rdi=path, esi=idx 0|1, edx=expected_hdr_len, rcx=min_bytes)
+
+# ---- strict Q4 loader: sys_open + sys_fstat + sys_mmap + G4Q1 header and
+# layer-record check against the compiled q4_layer_table ----
+map_and_validate_q4:
+    push rbx
+    push r12
+    push r13
+    mov eax, 2                      # open(path, O_RDONLY, 0)
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js io_fail
+    mov rbx, rax                    # fd
+    mov eax, 5                      # fstat(fd, &statb)
+    mov rdi, rbx
+    lea rsi, [rip+statb]
+    syscall
+    test rax, rax
+    jnz .Lmap_close_io
+    mov eax, dword ptr [rip+statb+STAT_MODE_OFF]
+    and eax, S_IFMT
+    cmp eax, S_IFREG
+    jne .Lmap_close_bad
+    mov r12, [rip+statb+STAT_SIZE_OFF]
+    movabs rax, Q4_FILE_BYTES
+    cmp r12, rax
+    jne .Lmap_close_bad
+    mov eax, 9                      # mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    xor edi, edi
+    mov rsi, r12
+    mov edx, 1
+    mov r10d, 2
+    mov r8, rbx
+    xor r9d, r9d
+    syscall
+    cmp rax, -4096
+    ja .Lmap_close_io
+    push rax
+    mov eax, 3
+    mov rdi, rbx
+    syscall
+    pop rax
+    mov r13, rax                    # base
+    cmp dword ptr [r13+0], 0x31513447 # "G4Q1"
+    jne bad_format
+    cmp dword ptr [r13+4], 1
+    jne bad_format
+    cmp dword ptr [r13+8], 4096
+    jne bad_format
+    cmp dword ptr [r13+12], 64
+    jne bad_format
+    cmp dword ptr [r13+16], 60
+    jne bad_format
+    cmp dword ptr [r13+20], H
+    jne bad_format
+    movabs rax, Q4_EMBED_ENC
+    cmp [r13+24], rax
+    jne bad_format
+    cmp qword ptr [r13+32], VOCAB*3024
+    jne bad_format
+    movabs rax, Q4_FINAL_NORM_ENC
+    cmp [r13+40], rax
+    jne bad_format
+    movabs rax, Q4_FILE_BYTES
+    cmp [r13+48], rax
+    jne bad_format
+    lea r9, [r13+56]                # header layer records
+    lea r10, [rip+q4_layer_table]
+    xor r8d, r8d
+.Lq4_chk:
+    mov rax, [r9+0]
+    cmp rax, [r10+17*8]
+    jne bad_format
+    mov rax, [r10+15*8]
+    sub rax, [r10+17*8]
+    cmp rax, [r9+8]
+    jne bad_format
+    mov rax, [r9+16]
+    and eax, 1
+    cmp rax, [r10+0]
+    jne bad_format
+    mov rax, [r9+16]
+    and eax, 2
+    cmp qword ptr [r10+8*8], 0
+    je .Lq4_chk_nov
+    cmp eax, 2
+    jne bad_format
+    jmp .Lq4_chk_next
+.Lq4_chk_nov:
+    test eax, eax
+    jnz bad_format
+.Lq4_chk_next:
+    add r9, 24
+    add r10, REC
+    inc r8
+    cmp r8, 60
+    jb .Lq4_chk
+    mov [rip+base], r13
+    mov qword ptr [rip+base+8], 0
+    mov [rip+size], r12
+    mov qword ptr [rip+size+8], 0
+    mov rdi, r13
+    mov rsi, r12
+    mov edx, MADV_SEQ
+    mov eax, SYS_MADVISE
+    syscall
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 map_and_validate_shard:
     push rbx
     push r12
@@ -2268,6 +2461,151 @@ dot:
     ret
 
 # ---- raw Linux thread pool (sys_clone + sys_futex, zero libpthread) ----
+
+# prep_q4_x(rsi=X, rcx=in, rdx=ntokens): xperm/gsums for dot_q4_row.
+# Per group of 64: xperm holds evens then odds, gsums holds the group sum
+# (the min term). Scalar on purpose: O(ntok*in) against O(rows*in) GEMV.
+prep_q4_x:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rsi                    # X cursor
+    lea r13, [rip+xperm]
+    lea r14, [rip+gsums]
+    mov r15, rcx                    # in
+    mov rbp, rcx
+    shr rbp, 6                      # groups
+    mov rbx, rdx                    # tokens left
+.Lpq_tok:
+    xor r8d, r8d                    # group index
+.Lpq_group:
+    mov rax, r8
+    shl rax, 8                      # group * 64 floats * 4
+    lea r9, [r12+rax]
+    lea r10, [r13+rax]
+    vxorps xmm0, xmm0, xmm0
+    xor ecx, ecx
+.Lpq_i:
+    movss xmm1, [r9+rcx*8]
+    movss [r10+rcx*4], xmm1
+    addss xmm0, xmm1
+    movss xmm1, [r9+rcx*8+4]
+    movss [r10+rcx*4+128], xmm1
+    addss xmm0, xmm1
+    inc rcx
+    cmp rcx, 32
+    jb .Lpq_i
+    movss [r14+r8*4], xmm0
+    inc r8
+    cmp r8, rbp
+    jb .Lpq_group
+    lea r12, [r12+r15*4]
+    lea r13, [r13+r15*4]
+    lea r14, [r14+rbp*4]
+    dec rbx
+    jnz .Lpq_tok
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+.macro Q4CHUNK boff, xoff, acce, acco
+    vmovq       xmm4, [rdi + \boff]
+    vpmovzxbd   ymm4, xmm4
+    vpand       ymm5, ymm4, [rip + q4_mask15]
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vmulps      ymm5, ymm5, ymm2
+    vmulps      ymm6, ymm6, ymm2
+    vfmadd231ps \acce, ymm5, [rsi + \xoff]
+    vfmadd231ps \acco, ymm6, [rsi + \xoff + 128]
+.endm
+
+# dot_q4_row(rdi=blocks, rsi=xperm, rdx=gsums, rcx=groups) -> xmm0.
+# Block: fp16 scale, fp16 min, 32 packed nibbles (even low, odd high).
+# Clobbers rax, rcx, rdi, rsi, rdx, ymm0-12. Preserves rbx, rbp, r8-r15.
+dot_q4_row:
+    vxorps      ymm7, ymm7, ymm7
+    vxorps      ymm8, ymm8, ymm8
+    vxorps      ymm9, ymm9, ymm9
+    vxorps      ymm10, ymm10, ymm10
+    vxorps      xmm11, xmm11, xmm11
+.Lq4_group:
+    mov         eax, [rdi]
+    vmovd       xmm1, eax
+    vcvtph2ps   ymm1, xmm1
+    vbroadcastss ymm2, xmm1
+    vpermilps   xmm3, xmm1, 1
+    vbroadcastss ymm3, xmm3
+    movss       xmm12, [rdx]
+    vfmadd231ss xmm11, xmm3, xmm12
+    Q4CHUNK 4, 0, ymm7, ymm8
+    Q4CHUNK 12, 32, ymm9, ymm10
+    Q4CHUNK 20, 64, ymm7, ymm8
+    Q4CHUNK 28, 96, ymm9, ymm10
+    add         rdi, 36
+    add         rsi, 256
+    add         rdx, 4
+    dec         rcx
+    jnz         .Lq4_group
+    vaddps      ymm7, ymm7, ymm8
+    vaddps      ymm9, ymm9, ymm10
+    vaddps      ymm7, ymm7, ymm9
+    vextractf128 xmm8, ymm7, 1
+    vaddps      xmm7, xmm7, xmm8
+    vhaddps     xmm7, xmm7, xmm7
+    vhaddps     xmm7, xmm7, xmm7
+    addss       xmm7, xmm11
+    vmovaps     xmm0, xmm7
+    ret
+
+.macro Q4DEQ boff, doff
+    vmovd       xmm4, [rsi + \boff]
+    vpmovzxbd   xmm4, xmm4
+    vpand       xmm5, xmm4, [rip + q4_mask15]
+    vpsrld      xmm6, xmm4, 4
+    vcvtdq2ps   xmm5, xmm5
+    vcvtdq2ps   xmm6, xmm6
+    vmulps      xmm5, xmm5, xmm2
+    vaddps      xmm5, xmm5, xmm3
+    vmulps      xmm6, xmm6, xmm2
+    vaddps      xmm6, xmm6, xmm3
+    vunpcklps   xmm7, xmm5, xmm6
+    vunpckhps   xmm8, xmm5, xmm6
+    vmovups     [rdi + \doff], xmm7
+    vmovups     [rdi + \doff + 16], xmm8
+.endm
+
+# dequant_q4_row(rsi=blocks, rdi=dst, rcx=groups): natural-order floats.
+dequant_q4_row:
+.Ldq_group:
+    mov         eax, [rsi]
+    vmovd       xmm1, eax
+    vcvtph2ps   xmm1, xmm1
+    vbroadcastss xmm2, xmm1
+    vpermilps   xmm3, xmm1, 1
+    vbroadcastss xmm3, xmm3
+    Q4DEQ 4, 0
+    Q4DEQ 8, 32
+    Q4DEQ 12, 64
+    Q4DEQ 16, 96
+    Q4DEQ 20, 128
+    Q4DEQ 24, 160
+    Q4DEQ 28, 192
+    Q4DEQ 32, 224
+    add         rsi, 36
+    add         rdi, 256
+    dec         rcx
+    jnz         .Ldq_group
+    ret
+
 start_worker_pool:
     push rbx
     push r12
@@ -2459,8 +2797,15 @@ head_worker_slice:
     div qword ptr [rip+nthreads]
     mov r15, rax                    # v_end
     mov r12, [rip+job_W]
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lhws_off_q4
     mov rax, rbx
     imul rax, rax, H*2
+    jmp .Lhws_off_done
+.Lhws_off_q4:
+    mov rax, rbx
+    imul rax, rax, 3024
+.Lhws_off_done:
     add r12, rax
     call head_range_compute
     pop r15
@@ -2475,6 +2820,8 @@ head_range_compute:
 .Lhrc_loop:
     cmp rbx, r15
     jae .Lhrc_done
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lhrc_q4
     mov rsi, r12
     mov rdi, r14
     mov ecx, H
@@ -2483,6 +2830,14 @@ head_range_compute:
     lea rdi, [rip+hbuf]
     mov ecx, H
     call dot
+    jmp .Lhrc_soft
+.Lhrc_q4:
+    mov rdi, r12
+    lea rsi, [rip+xperm]
+    lea rdx, [rip+gsums]
+    mov ecx, 84
+    call dot_q4_row
+.Lhrc_soft:
     vmovss [rsp], xmm0              # thread-local stack scratch: 30 * tanh(logit / 30)
     fld dword ptr [rsp]
     fdiv qword ptr [rip+k_cap]
@@ -2499,7 +2854,13 @@ head_range_compute:
     fmul qword ptr [rip+k_cap]
     lea rax, [rip+logits]
     fstp dword ptr [rax+rbx*4]
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lhrc_stride_q4
     add r12, H*2
+    jmp .Lhrc_next
+.Lhrc_stride_q4:
+    add r12, 3024
+.Lhrc_next:
     inc rbx
     jmp .Lhrc_loop
 .Lhrc_done:
@@ -2528,14 +2889,25 @@ matmul_worker_slice:
     mov rbp, [rip+job_out]
     mov r13, [rip+job_X]
     mov r14, [rip+job_Y]
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lmws_off_q4
     mov rax, rbx
     imul rax, r15
     shl rax, 1                      # r_start * in * 2 bytes
+    jmp .Lmws_off_done
+.Lmws_off_q4:
+    mov rax, r15
+    shr rax, 6
+    imul rax, 36
+    imul rax, rbx                   # r_start * (in/64) * 36 bytes
+.Lmws_off_done:
     mov r12, [rip+job_W]
     add r12, rax
 .Lmws_row:
     cmp rbx, [rsp+8]
     jae .Lmws_done
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lmws_row_q4
     mov rsi, r12
     mov rdi, [rsp]
     mov rcx, r15
@@ -2555,6 +2927,33 @@ matmul_worker_slice:
     cmp r9, [rip+ntok]
     jb .Lmws_tok
     lea r12, [r12+r15*2]
+    jmp .Lmws_row_done
+.Lmws_row_q4:
+    xor r9d, r9d
+    lea r10, [rip+xperm]
+    lea r11, [r14+rbx*4]
+.Lmws_tok_q4:
+    mov rdi, r12
+    mov rsi, r10
+    mov rax, r15
+    shr rax, 6
+    imul rax, r9
+    lea rdx, [rip+gsums]
+    lea rdx, [rdx+rax*4]
+    mov rcx, r15
+    shr rcx, 6
+    call dot_q4_row
+    vmovss [r11], xmm0
+    lea r10, [r10+r15*4]
+    lea r11, [r11+rbp*4]
+    inc r9
+    cmp r9, [rip+ntok]
+    jb .Lmws_tok_q4
+    mov rax, r15
+    shr rax, 6
+    imul rax, 36
+    add r12, rax
+.Lmws_row_done:
     inc rbx
     jmp .Lmws_row
 .Lmws_done:
@@ -2568,6 +2967,21 @@ matmul_worker_slice:
     ret
 
 matmul:
+    cmp qword ptr [rip+q4_mode], 0
+    je .Lmm_no_prep
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    mov rdx, [rip+ntok]
+    call prep_q4_x
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+.Lmm_no_prep:
     cmp qword ptr [rip+nthreads], 1
     ja .Lmm_mt
     push rbx
@@ -2583,6 +2997,8 @@ matmul:
     mov rbp, r8
     xor ebx, ebx
 .Lmm_row:
+    cmp qword ptr [rip+q4_mode], 0
+    jne .Lmm_row_q4
     mov rsi, r12
     lea rdi, [rip+row]
     mov rcx, r15
@@ -2602,6 +3018,33 @@ matmul:
     cmp r9, [rip+ntok]
     jb .Lmm_tok
     lea r12, [r12+r15*2]
+    jmp .Lmm_row_done
+.Lmm_row_q4:
+    xor r9d, r9d
+    lea r10, [rip+xperm]
+    lea r11, [r14+rbx*4]
+.Lmm_tok_q4:
+    mov rdi, r12
+    mov rsi, r10
+    mov rax, r15
+    shr rax, 6
+    imul rax, r9
+    lea rdx, [rip+gsums]
+    lea rdx, [rdx+rax*4]
+    mov rcx, r15
+    shr rcx, 6
+    call dot_q4_row
+    vmovss [r11], xmm0
+    lea r10, [r10+r15*4]
+    lea r11, [r11+rbp*4]
+    inc r9
+    cmp r9, [rip+ntok]
+    jb .Lmm_tok_q4
+    mov rax, r15
+    shr rax, 6
+    imul rax, 36
+    add r12, rax
+.Lmm_row_done:
     inc rbx
     cmp rbx, rbp
     jb .Lmm_row

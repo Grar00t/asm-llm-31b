@@ -35,7 +35,7 @@ if [ "$info_out" != "$ver_out" ]; then
     exit 1
 fi
 case "$info_out" in
-    *"elf_bytes :"*"detected  : avx2=1 fma=1 f16c=1 os_ymm=1"*"G4V1"*) ;;
+    *"elf_bytes :"*"detected  : avx2=1 fma=1 f16c=1 os_ymm=1"*"q4        : G4Q1"*"G4V1"*) ;;
     *) printf 'FAIL info content:\n%s\n' "$info_out" >&2; exit 1 ;;
 esac
 
@@ -332,4 +332,12 @@ if [ "$nostop_out" != "$want_2" ]; then
     exit 1
 fi
 
-printf 'CLI_LOADER_CHECKS=PASS cases=72 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
+# 17. Q4 (G4Q1) source selection and loader checks
+expect_rc 64 "q4-conflict-weights" "$BIN" --q4 "$TMP/x.g4q" --weights "$TMP" --tokens 2
+expect_rc 64 "q4-conflict-shard2" "$BIN" --q4 "$TMP/x.g4q" --shard2 "$TMP/y.safetensors" --tokens 2
+expect_rc 74 "q4-missing" "$BIN" --q4 "$TMP/nope.g4q" --layers 1 --tokens 2
+printf 'G4Q1' > "$TMP/bad.g4q"
+expect_rc 74 "q4-truncated" "$BIN" --q4 "$TMP/bad.g4q" --layers 1 --tokens 2
+expect_rc 74 "q4-dir" "$BIN" --q4 "$TMP" --layers 1 --tokens 2
+
+printf 'CLI_LOADER_CHECKS=PASS cases=77 q4=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
