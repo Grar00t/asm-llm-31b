@@ -2,9 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--out file]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --logits-in <file> [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64] [--out file]
 #
 # Exit codes:
 #   0  = success
@@ -34,12 +34,22 @@
 .equ MODE_0644,     0x1A4
 .equ MAX_GEN_CAP,   1024
 .equ SYS_STAT,      4
+.equ SYS_MUNMAP,    11
 .equ SYS_MADVISE,   28
+.equ SYS_CLONE,     56
+.equ SYS_EXIT,      60
 .equ SYS_GETRUSAGE, 98
+.equ SYS_FUTEX,     202
 .equ SYS_CLOCK_GET, 228
+.equ SYS_EXIT_GRP,  231
 .equ SYS_GETRANDOM, 318
 .equ MADV_SEQ,      2
 .equ MADV_DONTNEED, 4
+.equ CLONE_FLAGS,   0x10F00         # CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
+.equ FUTEX_WAIT_P,  128             # FUTEX_WAIT_PRIVATE
+.equ FUTEX_WAKE_P,  129             # FUTEX_WAKE_PRIVATE
+.equ MAX_THREADS,   64
+.equ WORKER_BYTES,  131072          # 128 KiB per worker: [0..86015]=row_buf, [98304..131071]=32 KiB stack
 .equ CLOCK_MONO,    1
 .equ RUSAGE_SELF,   0
 .equ RU_MAXRSS_OFF, 32
@@ -107,6 +117,7 @@ opt_topk:     .asciz "--top-k"
 opt_seed:     .asciz "--seed"
 opt_vocab:    .asciz "--vocab"
 opt_logitsin: .asciz "--logits-in"
+opt_threads:  .asciz "--threads"
 opt_lowmem:   .asciz "--low-mem"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
@@ -116,13 +127,13 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  asm-llm-31b :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
 MSG m_det_f16," f16c="
 MSG m_det_ymm," os_ymm="
-MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  sampler   : greedy (--temp 0) | top-64 softmax + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
 MSG m_noisa,  "error: CPU missing required ISA (need AVX2 + FMA + F16C + OS YMM support)\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
@@ -137,6 +148,8 @@ MSG m_next,   "next_token_id="
 MSG m_bench1, "BENCH binary_bytes="
 MSG m_bench2, " mmap_bytes="
 MSG m_bench_r," peak_rss_kb="
+MSG m_bench_c," cold_start_us="
+MSG m_bench_t," threads="
 MSG m_bench3, " elapsed_ms="
 MSG m_bench4, " tok_per_sec="
 MSG m_dot,    "."
@@ -177,10 +190,14 @@ bench_mode: .skip 8
 gen_step:   .skip 8
 out_fd:     .skip 8
 t0_ns:      .skip 8
+start_ns:   .skip 8
+cold_us:    .skip 8
 tsbuf:      .skip 16
 temp_f32:   .skip 8
 temp_pos:   .skip 8
 top_k:      .skip 8
+nthreads:   .skip 8
+nworkers:   .skip 8
 low_mem:    .skip 8
 seed_given: .skip 8
 prng_state: .skip 8
@@ -194,6 +211,19 @@ topk_id:    .skip TOPK*4
 topk_val:   .skip TOPK*4
 topk_w:     .skip TOPK*8
 quiet:      .skip 8
+# Thread pool synchronization & job descriptor (cache-line aligned)
+.balign 64
+job_gen:       .skip 4
+job_done:      .skip 4
+alive_workers: .skip 4
+pool_started:  .skip 4
+job_op:        .skip 8
+job_W:         .skip 8
+job_X:         .skip 8
+job_Y:         .skip 8
+job_in:        .skip 8
+job_out:       .skip 8
+worker_mem:    .skip MAX_THREADS*8
 p_shard1:   .skip 8
 p_shard2:   .skip 8
 p_tokens:   .skip 8
@@ -215,9 +245,13 @@ c_sin:      .skip 8
 .text
 .global _start
 _start:
+    # Capture process entry timestamp immediately (pure scalar syscall, no AVX)
+    call now_ns
+    mov [rip+start_ns], rax
     mov qword ptr [rip+nlayers], 60
     mov qword ptr [rip+max_tokens], 1
     mov qword ptr [rip+top_k], TOPK
+    mov qword ptr [rip+nthreads], 1
     mov qword ptr [rip+out_fd], -1
     mov r12, [rsp]                  # r12 = argc
     lea r13, [rsp+8]                # r13 = argv
@@ -328,6 +362,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_logitsin
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_threads]
+    call streq
+    test eax, eax
+    jnz .Lopt_threads
 
     mov rdi, rbx
     lea rsi, [rip+opt_lowmem]
@@ -500,6 +540,22 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_threads:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    test eax, eax
+    jz arg_fail
+    cmp eax, MAX_THREADS
+    ja arg_fail
+    mov [rip+nthreads], rax
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_lowmem:
     mov qword ptr [rip+low_mem], 1
     inc r14
@@ -659,11 +715,19 @@ _start:
     call map_and_validate_shard
 
 .Lshards_ok:
-    cmp qword ptr [rip+bench_mode], 0
-    je .Lno_t0
+    # Spawn worker pool if --threads > 1
+    call start_worker_pool
+    # Record cold_start_us = (now_ns - start_ns) / 1000 right after ELF+CPUID+mmap+pool setup
     call now_ns
     mov [rip+t0_ns], rax
-.Lno_t0:
+    sub rax, [rip+start_ns]
+    jns .Lcs_pos
+    xor eax, eax
+.Lcs_pos:
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov [rip+cold_us], rax
     # For autoregressive mode (--max-tokens > 1) with --out, open output file once for uint32 LE stream
     cmp qword ptr [rip+max_tokens], 1
     jbe .Lgen_init
@@ -753,43 +817,29 @@ _start:
     call rmsnorm_rows
     movabs rax, EMBED_ENC
     call decode
+    cmp qword ptr [rip+nthreads], 1
+    ja .Lhead_mt
     mov r12, rax
+    lea r14, [rip+row]
     xor ebx, ebx
-    xor r13d, r13d
-.Lhead_v:
-    mov rsi, r12
-    lea rdi, [rip+row]
-    mov ecx, H
-    call bf16_to_f32
-    lea rsi, [rip+row]
-    lea rdi, [rip+hbuf]
-    mov ecx, H
-    call dot
-    vmovss [rip+scratch], xmm0      # 30 * tanh(logit / 30)
-    fld dword ptr [rip+scratch]
-    fdiv qword ptr [rip+k_cap]
-    fadd st(0), st(0)
-    call x87_exp
-    fld1
-    faddp
-    fld qword ptr [rip+k_two]
-    fdiv st(0), st(1)
-    fstp st(1)
-    fld1
-    fsub st(0), st(1)
-    fstp st(1)
-    fmul qword ptr [rip+k_cap]
-    lea rax, [rip+logits]
-    fstp dword ptr [rax+rbx*4]
-    vmovss xmm0, [rax+rbx*4]
-    vucomiss xmm0, [rax+r13*4]
-    jbe .Lhead_next
-    mov r13, rbx
-.Lhead_next:
-    add r12, H*2
-    inc rbx
-    cmp rbx, VOCAB
-    jb .Lhead_v
+    mov r15d, VOCAB
+    call head_range_compute
+    jmp .Lhead_done
+.Lhead_mt:
+    mov [rip+job_W], rax
+    mov qword ptr [rip+job_op], 2
+    mov dword ptr [rip+job_done], 0
+    lock add dword ptr [rip+job_gen], 1
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_gen]
+    mov esi, FUTEX_WAKE_P
+    mov edx, 0x7FFFFFFF
+    syscall
+    xor r12d, r12d                  # tid = 0
+    lea r13, [rip+row]
+    call head_worker_slice
+    call wait_workers_done
+.Lhead_done:
 
     # Select token: greedy argmax when --temp == 0, else top-K weighted softmax sample
     mov rcx, VOCAB
@@ -853,6 +903,7 @@ _start:
     syscall
 
 .Lafter_run:
+    call stop_worker_pool
     cmp qword ptr [rip+bench_mode], 0
     je .Ldone_ok
     call emit_bench_report
@@ -924,10 +975,11 @@ bad_format:
     mov edi, 74
     jmp exit
 io_fail:
+    call stop_worker_pool
     SAY 2, m_io
     mov edi, 74
 exit:
-    mov eax, 60
+    mov eax, SYS_EXIT_GRP
     syscall
 
 # ---- standalone --logits-in sampling & vocab driver ----
@@ -995,10 +1047,16 @@ run_logits_only:
     mov [rip+out_fd], rax
 
 .Llo_timing:
-    cmp qword ptr [rip+bench_mode], 0
-    je .Llo_loop_init
     call now_ns
     mov [rip+t0_ns], rax
+    sub rax, [rip+start_ns]
+    jns .Llo_cs_pos
+    xor eax, eax
+.Llo_cs_pos:
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov [rip+cold_us], rax
 .Llo_loop_init:
     mov qword ptr [rip+gen_step], 0
 .Llo_loop:
@@ -1799,6 +1857,16 @@ emit_bench_report:
     mov edi, 1
     call write_num_fd
 
+    # cold_start_us and threads
+    SAY 1, m_bench_c
+    mov edi, 1
+    mov rax, [rip+cold_us]
+    call write_num_fd
+    SAY 1, m_bench_t
+    mov edi, 1
+    mov rax, [rip+nthreads]
+    call write_num_fd
+
     # elapsed_ms = elapsed_ns / 1_000_000
     SAY 1, m_bench3
     mov rax, r12
@@ -2114,7 +2182,309 @@ dot:
     vhaddps xmm0, xmm0, xmm0
     ret
 
+# ---- raw Linux thread pool (sys_clone + sys_futex, zero libpthread) ----
+start_worker_pool:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rax, [rip+nthreads]
+    cmp rax, 1
+    jbe .Lswp_ret
+    cmp dword ptr [rip+pool_started], 0
+    jne .Lswp_ret
+    dec rax                         # nworkers = nthreads - 1
+    mov [rip+nworkers], rax
+    mov dword ptr [rip+alive_workers], eax
+    mov dword ptr [rip+job_gen], 0
+    mov dword ptr [rip+job_done], 0
+    mov dword ptr [rip+pool_started], 1
+    mov r12d, 1                     # tid = 1..nthreads-1
+.Lswp_spawn:
+    # mmap 128 KiB per worker: [0..86015]=row_buf, [98304..131071]=stack
+    mov eax, 9                      # SYS_mmap
+    xor edi, edi
+    mov esi, WORKER_BYTES
+    mov edx, 3                      # PROT_READ | PROT_WRITE
+    mov r10d, 0x22                  # MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    cmp rax, -4096
+    ja .Lswp_fail
+    lea rcx, [rip+worker_mem]
+    mov [rcx+r12*8], rax
+    lea rsi, [rax+WORKER_BYTES-16]  # 16-byte aligned child stack
+    mov [rsi], r12                  # child tid
+    mov [rsi+8], rax                # child private row_buf base
+    mov eax, SYS_CLONE
+    mov rdi, CLONE_FLAGS
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    syscall
+    test rax, rax
+    js .Lswp_fail
+    jz worker_entry                 # rax == 0 -> child thread!
+    inc r12
+    cmp r12, [rip+nthreads]
+    jb .Lswp_spawn
+.Lswp_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lswp_fail:
+    # Mark only already-spawned workers as alive so stop_worker_pool won't hang
+    dec r12
+    mov dword ptr [rip+alive_workers], r12d
+    mov [rip+nworkers], r12
+    jmp io_fail
+
+worker_entry:
+    # Child starts here with rsp -> [tid, row_buf_base]
+    pop r12                         # tid (1..nthreads-1)
+    pop r13                         # private row_buf pointer
+    xor r14d, r14d                  # local_gen = 0
+.Lw_wait:
+    mov eax, dword ptr [rip+job_gen]
+    cmp eax, r14d
+    jne .Lw_run
+    mov edx, r14d
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_gen]
+    mov esi, FUTEX_WAIT_P
+    xor r10d, r10d
+    syscall
+    jmp .Lw_wait
+.Lw_run:
+    mov r14d, eax
+    mov rax, [rip+job_op]
+    cmp rax, 3
+    je .Lw_exit
+    cmp rax, 2
+    je .Lw_head
+    call matmul_worker_slice
+    jmp .Lw_done
+.Lw_head:
+    call head_worker_slice
+.Lw_done:
+    mov eax, 1
+    lock xadd dword ptr [rip+job_done], eax
+    inc eax
+    cmp eax, dword ptr [rip+nworkers]
+    jb .Lw_wait
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_done]
+    mov esi, FUTEX_WAKE_P
+    mov edx, 1
+    syscall
+    jmp .Lw_wait
+.Lw_exit:
+    mov eax, -1
+    lock xadd dword ptr [rip+alive_workers], eax
+    dec eax
+    jnz .Lw_die
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+alive_workers]
+    mov esi, FUTEX_WAKE_P
+    mov edx, 1
+    syscall
+.Lw_die:
+    mov eax, SYS_EXIT               # terminate ONLY this worker thread
+    xor edi, edi
+    syscall
+
+wait_workers_done:
+    mov r8d, dword ptr [rip+nworkers]
+.Lwwd_loop:
+    mov eax, dword ptr [rip+job_done]
+    cmp eax, r8d
+    jae .Lwwd_ret
+    mov edx, eax
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_done]
+    mov esi, FUTEX_WAIT_P
+    xor r10d, r10d
+    syscall
+    jmp .Lwwd_loop
+.Lwwd_ret:
+    ret
+
+stop_worker_pool:
+    cmp dword ptr [rip+pool_started], 0
+    je .Lstop_ret
+    push r12
+    mov dword ptr [rip+pool_started], 0
+    mov qword ptr [rip+job_op], 3
+    lock add dword ptr [rip+job_gen], 1
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_gen]
+    mov esi, FUTEX_WAKE_P
+    mov edx, 0x7FFFFFFF
+    syscall
+.Lstop_wait:
+    mov eax, dword ptr [rip+alive_workers]
+    test eax, eax
+    jz .Lstop_unmap
+    mov edx, eax
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+alive_workers]
+    mov esi, FUTEX_WAIT_P
+    xor r10d, r10d
+    syscall
+    jmp .Lstop_wait
+.Lstop_unmap:
+    mov r12d, 1
+.Lstop_free:
+    cmp r12, [rip+nthreads]
+    jae .Lstop_done
+    lea rax, [rip+worker_mem]
+    mov rdi, [rax+r12*8]
+    test rdi, rdi
+    jz .Lstop_next
+    mov qword ptr [rax+r12*8], 0
+    mov esi, WORKER_BYTES
+    mov eax, SYS_MUNMAP
+    syscall
+.Lstop_next:
+    inc r12
+    jmp .Lstop_free
+.Lstop_done:
+    pop r12
+.Lstop_ret:
+    ret
+
+# head_worker_slice(r12=tid, r13=row_buf): computes logits[v_start..v_end)
+head_worker_slice:
+    push rbx
+    push r12
+    push r14
+    push r15
+    mov r14, r13                    # row_buf
+    mov rax, r12
+    imul rax, rax, VOCAB
+    xor edx, edx
+    div qword ptr [rip+nthreads]
+    mov rbx, rax                    # v_start
+    lea rax, [r12+1]
+    imul rax, rax, VOCAB
+    xor edx, edx
+    div qword ptr [rip+nthreads]
+    mov r15, rax                    # v_end
+    mov r12, [rip+job_W]
+    mov rax, rbx
+    imul rax, rax, H*2
+    add r12, rax
+    call head_range_compute
+    pop r15
+    pop r14
+    pop r12
+    pop rbx
+    ret
+
+# head_range_compute(r12=W_row, r14=row_buf, rbx=v_start, r15=v_end): thread-safe (uses stack scratch)
+head_range_compute:
+    sub rsp, 16
+.Lhrc_loop:
+    cmp rbx, r15
+    jae .Lhrc_done
+    mov rsi, r12
+    mov rdi, r14
+    mov ecx, H
+    call bf16_to_f32
+    mov rsi, r14
+    lea rdi, [rip+hbuf]
+    mov ecx, H
+    call dot
+    vmovss [rsp], xmm0              # thread-local stack scratch: 30 * tanh(logit / 30)
+    fld dword ptr [rsp]
+    fdiv qword ptr [rip+k_cap]
+    fadd st(0), st(0)
+    call x87_exp
+    fld1
+    faddp
+    fld qword ptr [rip+k_two]
+    fdiv st(0), st(1)
+    fstp st(1)
+    fld1
+    fsub st(0), st(1)
+    fstp st(1)
+    fmul qword ptr [rip+k_cap]
+    lea rax, [rip+logits]
+    fstp dword ptr [rax+rbx*4]
+    add r12, H*2
+    inc rbx
+    jmp .Lhrc_loop
+.Lhrc_done:
+    add rsp, 16
+    ret
+
+# matmul_worker_slice(r12=tid, r13=row_buf): computes rows [r_start..r_end) of job_*
+matmul_worker_slice:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16                     # [rsp]=row_buf, [rsp+8]=r_end
+    mov [rsp], r13
+    mov rax, r12
+    mul qword ptr [rip+job_out]
+    div qword ptr [rip+nthreads]
+    mov rbx, rax                    # r_start
+    lea rax, [r12+1]
+    mul qword ptr [rip+job_out]
+    div qword ptr [rip+nthreads]
+    mov [rsp+8], rax                # r_end
+    mov r15, [rip+job_in]
+    mov rbp, [rip+job_out]
+    mov r13, [rip+job_X]
+    mov r14, [rip+job_Y]
+    mov rax, rbx
+    imul rax, r15
+    shl rax, 1                      # r_start * in * 2 bytes
+    mov r12, [rip+job_W]
+    add r12, rax
+.Lmws_row:
+    cmp rbx, [rsp+8]
+    jae .Lmws_done
+    mov rsi, r12
+    mov rdi, [rsp]
+    mov rcx, r15
+    call bf16_to_f32
+    xor r9d, r9d
+    mov r10, r13
+    lea r11, [r14+rbx*4]
+.Lmws_tok:
+    mov rsi, [rsp]
+    mov rdi, r10
+    mov rcx, r15
+    call dot
+    vmovss [r11], xmm0
+    lea r10, [r10+r15*4]
+    lea r11, [r11+rbp*4]
+    inc r9
+    cmp r9, [rip+ntok]
+    jb .Lmws_tok
+    lea r12, [r12+r15*2]
+    inc rbx
+    jmp .Lmws_row
+.Lmws_done:
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
 matmul:
+    cmp qword ptr [rip+nthreads], 1
+    ja .Lmm_mt
     push rbx
     push rbp
     push r12
@@ -2156,6 +2526,29 @@ matmul:
     pop r12
     pop rbp
     pop rbx
+    ret
+.Lmm_mt:
+    push r12
+    push r13
+    mov [rip+job_W], rdi
+    mov [rip+job_X], rsi
+    mov [rip+job_Y], rdx
+    mov [rip+job_in], rcx
+    mov [rip+job_out], r8
+    mov qword ptr [rip+job_op], 1
+    mov dword ptr [rip+job_done], 0
+    lock add dword ptr [rip+job_gen], 1
+    mov eax, SYS_FUTEX
+    lea rdi, [rip+job_gen]
+    mov esi, FUTEX_WAKE_P
+    mov edx, 0x7FFFFFFF
+    syscall
+    xor r12d, r12d                  # tid = 0
+    lea r13, [rip+row]
+    call matmul_worker_slice
+    call wait_workers_done
+    pop r13
+    pop r12
     ret
 
 rmsnorm_rows:

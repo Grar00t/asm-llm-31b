@@ -53,6 +53,9 @@ expect_rc 64 "temp-dot-only" "$BIN" --weights "$TMP" --temp . --tokens 2
 expect_rc 64 "topk-0" "$BIN" --weights "$TMP" --top-k 0 --tokens 2
 expect_rc 64 "topk-65" "$BIN" --weights "$TMP" --top-k 65 --tokens 2
 expect_rc 64 "topk-alpha" "$BIN" --weights "$TMP" --top-k abc --tokens 2
+expect_rc 64 "threads-0" "$BIN" --weights "$TMP" --threads 0 --tokens 2
+expect_rc 64 "threads-65" "$BIN" --weights "$TMP" --threads 65 --tokens 2
+expect_rc 64 "threads-alpha" "$BIN" --weights "$TMP" --threads abc --tokens 2
 expect_rc 64 "seed-alpha" "$BIN" --weights "$TMP" --seed notnum --tokens 2
 
 # 3. Token validation (rc=65)
@@ -66,6 +69,7 @@ expect_rc 74 "bench-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 
 expect_rc 74 "max-tokens-and-bench-loader" "$BIN" --weights "$TMP" --layers 60 --max-tokens 3 --bench --tokens 2
 expect_rc 74 "low-mem-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --low-mem --tokens 2,100
 expect_rc 74 "topk-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --top-k 16 --low-mem --tokens 2
+expect_rc 74 "threads-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --threads 4 --tokens 2
 
 # 5. Safetensors shard loader negative controls (rc=74)
 expect_rc 74 "missing-shard" "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 --tokens 2
@@ -291,16 +295,17 @@ expect_rc 1 "encode-empty-stdin" sh -c 'printf "" | python3 tools/build_vocab.py
 expect_rc 1 "decode-truncated-g4v" python3 tools/build_vocab.py --decode "$TMP/v_short.g4v" --ids 0
 expect_rc 1 "decode-oob-id" python3 tools/build_vocab.py --decode "$TMP/tok.g4v" --ids 999
 
-# 14. Verify --bench prints binary_bytes, mmap_bytes, peak_rss_kb, elapsed_ms, tok_per_sec
-bench_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 2 --bench)"
+# 14. Verify --bench prints binary_bytes, mmap_bytes, peak_rss_kb, cold_start_us, threads, elapsed_ms, tok_per_sec
+bench_out="$("$BIN" --logits-in "$TMP/logits.f32" --temp 0 --max-tokens 2 --threads 4 --bench)"
 case "$bench_out" in
-    *"BENCH binary_bytes="*" mmap_bytes="*" peak_rss_kb="*" elapsed_ms="*" tok_per_sec="*) ;;
-    *) printf 'FAIL bench output missing peak_rss_kb:\n%s\n' "$bench_out" >&2; exit 1 ;;
+    *"BENCH binary_bytes="*" mmap_bytes="*" peak_rss_kb="*" cold_start_us="*" threads=4 elapsed_ms="*" tok_per_sec="*) ;;
+    *) printf 'FAIL bench output missing fields:\n%s\n' "$bench_out" >&2; exit 1 ;;
 esac
 rss_kb="$(printf '%s\n' "$bench_out" | sed -n 's/.*peak_rss_kb=\([0-9][0-9]*\).*/\1/p')"
-if [ -z "$rss_kb" ] || [ "$rss_kb" -le 0 ]; then
-    printf 'FAIL peak_rss_kb not positive: [%s]\n' "$rss_kb" >&2
+cold_us="$(printf '%s\n' "$bench_out" | sed -n 's/.*cold_start_us=\([0-9][0-9]*\).*/\1/p')"
+if [ -z "$rss_kb" ] || [ "$rss_kb" -le 0 ] || [ -z "$cold_us" ]; then
+    printf 'FAIL bench metrics invalid: rss=[%s] cold=[%s]\n' "$rss_kb" "$cold_us" >&2
     exit 1
 fi
 
-printf 'CLI_LOADER_CHECKS=PASS cases=61 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$rss_kb"
+printf 'CLI_LOADER_CHECKS=PASS cases=66 temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$cold_us" "$rss_kb"
