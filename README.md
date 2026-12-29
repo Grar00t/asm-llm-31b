@@ -7,9 +7,9 @@
   \__,_|___/_| |_| |_|      |_|_|_| |_| |_|     |___/_|_|_.__/
 ```
 
-**Bare-metal x86-64 assembly inference for a 60-layer 31B BF16/Q4 transformer (Gemma 4 31B layout).**
+**Zero-libc x86-64 assembly inference on Linux for a 60-layer 31B BF16/Q4 transformer (Gemma 4 31B layout).**
 
-`52,728 B reproducible static ELF` · `12,754 B .text` · `0 libc / 0 libpthread` · `31 µs cold start` · `3.62 GB RSS for 62.5 GB BF16` · `1.02 GB RSS for 17.3 GB Q4` · `80/80 tests`
+`52,728 B reproducible static ELF` · `12,754 B .text` · `0 libc / 0 libpthread` · `31 µs setup` · `3.62 GB RSS for 62.5 GB BF16` · `1.02 GB RSS for 17.3 GB Q4` · `80/80 tests`
 
 </div>
 
@@ -74,7 +74,7 @@ Example `./build/g4-run --info` output:
 =================================================================
 ```
 
-## Live 60-Layer Arabic Receipt (NVMe, 16 GB RAM Host)
+## Live 60-Layer Arabic Receipt (NVMe, 16 GB RAM / 15 GiB Usable)
 
 ```bash
 python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة السعودية هي" \
@@ -90,14 +90,14 @@ python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة 
 
 `--q4 FILE` runs the same assembly forward pass from a `17,269,264,384`-byte `G4Q1` file: asymmetric 4-bit blocks, group 64, fp16 scale and lo per block, raw BF16 norms, `embed_tokens` last and reused as the tied head.
 
-Measured on `15 GiB` RAM, NVMe (`12` threads, greedy 4-token Arabic prompt `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"`, `--stop-id 106 --bench --quiet`):
+Measured on `16 GB` RAM (`15 GiB` usable), NVMe (`12` threads, greedy 4-token Arabic prompt `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"`, `--stop-id 106 --bench --quiet`). Times are `elapsed_ms` from `--bench`:
 
-- cold, `--low-mem`: `82.406 s`
-- warm, `--keep-mb 8192`: `36.171 s` (`peak_rss_kb=9381960`)
-- warm, `--keep-mb 10240`: `34.503 s` (`peak_rss_kb=11517156`)
+- first run, `--low-mem`: `82.406 s`
+- repeat run, `--keep-mb 8192`: `36.171–36.254 s` (`peak_rss_kb=9382236`, safer default on this host)
+- repeat run, `--keep-mb 10240`: `34.503–34.868 s` (`peak_rss_kb=11516828`, near 11 GiB RSS)
 - ELF: `52,728` bytes (`12,754 B` `.text`), reproducible (`make verify`)
 
-## Live 60-Layer Arabic Receipt, Q4 (SATA HDD, 16 GB RAM Host)
+## Live 60-Layer Arabic Receipt, Q4 (SATA HDD, 16 GB RAM / 15 GiB Usable)
 
 ```bash
 python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة السعودية هي" \
@@ -147,7 +147,7 @@ printf '%s' 'عاصمة المملكة العربية السعودية هي' \
 | Layer 5 full-attention unit check | `cos=1.000000000000`, `rmse/rms=9.082e-08`, `max_abs=7.629e-06` (`2 ULP` at `+72.00613`) | — |
 | Full 60-layer live Arabic pass (`g4-run`) | `"عاصمة السعودية هي"` -> `" الرياض."` (`mmap=62.5 GB`, **`peak_rss=3.62 GB`**, `12T`, `299.2 s` for 4 tokens) | — |
 | Q4 layer-1 hidden vs BF16 (`--q4`, 4 tokens) | `cos=0.999207..0.999515`, `rel=0.0311..0.0400`, t1/t12 `cmp` bit-identical | — |
-| Full 60-layer live Arabic pass, Q4 (`--q4`, NVMe) | `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"` (`mmap=17.3 GB`, `12T`, `4` tokens: cold `--low-mem` `82.406 s`; warm `--keep-mb 8192` `36.171 s`; warm `--keep-mb 10240` `34.503 s`) | — |
+| Full 60-layer live Arabic pass, Q4 (`--q4`, NVMe) | `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"` (`mmap=17.3 GB`, `12T`, `4` tokens, `--bench` `elapsed_ms`: first run `--low-mem` `82.406 s`; repeat `--keep-mb 8192` `36.171–36.254 s`; repeat `--keep-mb 10240` `34.503–34.868 s`) | — |
 | Full 60-layer live Arabic pass, Q4 (`--q4`, SATA HDD) | `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"` (`mmap=17.3 GB`, **`peak_rss=1.02 GB`**, `12T`, `425.9 s` for 4 tokens, disk-bound) | — |
 | Live `--bench` (L0, 4 tokens, warm cache) | `t=1`: `274 ms` (`14.59 tok/s`) · `t=6`: `53 ms` (`74.94 tok/s`, pre-prefetch `54 ms` / `72.76 tok/s`) · `t=auto(12)`: `49 ms` (`81.19 tok/s`) | — |
 

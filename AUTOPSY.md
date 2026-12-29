@@ -1,4 +1,4 @@
-# Bare-Metal Autopsy: 62.5 GB BF16 31B Transformer (`Gemma 4 31B` Layout)
+# Safetensors Byte-Layout Autopsy: 62.5 GB BF16 31B Transformer (`Gemma 4 31B` Layout)
 
 Everything below was measured directly from the two raw `.safetensors` shards (`49,784,788,364` B + `12,761,549,884` B = `62,546,338,248` B) and verified bit-exact or to FP32 epsilon against a `float64` reference and live 60-layer execution in `build/g4-run`.
 
