@@ -1,9 +1,11 @@
-import json, struct
+import json, os, struct, sys
 from pathlib import Path
 import numpy as np
 
-SRC = Path('/workspace/gemma4-raw')
-OUT = Path('/run/media/user/DATA/gemma4-31b-q4g64.g4q')
+SRC = Path(sys.argv[1] if len(sys.argv) > 1
+           else os.environ.get('G4_RAW_DIR', 'gemma4-raw'))
+OUT = Path(sys.argv[2] if len(sys.argv) > 2
+           else os.environ.get('G4_Q4_FILE', 'gemma4-31b-q4g64.g4q'))
 index = {}
 for line in open('/tmp/tensors.jsonl'):
     r = json.loads(line)

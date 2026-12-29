@@ -1,16 +1,19 @@
-import json, struct, time
+import json, os, struct, sys, time
 from collections import defaultdict
 from pathlib import Path
 import numpy as np
 
-SRC = Path('/workspace/gemma4-raw')
-OUT = Path('/run/media/user/DATA/gemma4-31b-q4g64.g4q')
+SRC = Path(sys.argv[1] if len(sys.argv) > 1
+           else os.environ.get('G4_RAW_DIR', 'gemma4-raw'))
+OUT = Path(sys.argv[2] if len(sys.argv) > 2
+           else os.environ.get('G4_Q4_FILE', 'gemma4-31b-q4g64.g4q'))
 PART = OUT.with_suffix('.part')
+INDEX_PATH = Path(os.environ.get('G4_INDEX_JSONL', '/tmp/tensors.jsonl'))
 GROUP = 64
 HEADER = 4096
 
 index = {}
-for line in open('/tmp/tensors.jsonl'):
+for line in open(INDEX_PATH):
     r = json.loads(line)
     index[r['name']] = r
 
@@ -101,7 +104,9 @@ def write_raw(f, name):
     r = index[name]
     with open(SRC / r['shard'], 'rb') as src:
         src.seek(r['offset'])
-        f.write(src.read(r['bytes']))
+        data = src.read(r['bytes'])
+        assert len(data) == r['bytes'], (name, len(data), r['bytes'])
+        f.write(data)
 
 layer_records = []
 with open(PART, 'wb', buffering=8 * 1024 * 1024) as f:

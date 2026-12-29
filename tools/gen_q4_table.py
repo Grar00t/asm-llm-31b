@@ -1,8 +1,8 @@
-import struct, sys
+import os, struct, sys
 from pathlib import Path
 
 SRC = Path(sys.argv[1] if len(sys.argv) > 1
-           else '/run/media/user/DATA/gemma4-31b-q4g64.g4q')
+           else os.environ.get('G4_Q4_FILE', 'gemma4-31b-q4g64.g4q'))
 OUT = Path('g4_forward/g4_q4_table.s')
 H, FF, VOCAB = 5376, 21504, 262144
 

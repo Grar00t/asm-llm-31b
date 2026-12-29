@@ -2,9 +2,9 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --q4 <file.g4q> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--bench] [--out file] [--quiet]
+#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
+#   g4-run --q4 <file.g4q> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
+#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
 #   g4-run --logits-in <file> [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
 #
 # Exit codes:
@@ -47,6 +47,7 @@
 .equ SYS_EXIT_GRP,  231
 .equ SYS_GETRANDOM, 318
 .equ MADV_SEQ,      2
+.equ MADV_NORMAL,   0
 .equ MADV_DONTNEED, 4
 .equ CLONE_FLAGS,   0x10F00         # CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
 .equ FUTEX_WAIT_P,  128             # FUTEX_WAIT_PRIVATE
@@ -128,6 +129,7 @@ opt_logitsin: .asciz "--logits-in"
 opt_threads:  .asciz "--threads"
 val_auto:     .asciz "auto"
 opt_lowmem:   .asciz "--low-mem"
+opt_keep:     .asciz "--keep-mb"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
 opt_quiet1:   .asciz "-q"
@@ -136,7 +138,7 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
@@ -213,6 +215,7 @@ top_k:      .skip 8
 nthreads:   .skip 8
 nworkers:   .skip 8
 low_mem:    .skip 8
+keep_bytes: .skip 8
 seed_given: .skip 8
 prng_state: .skip 8
 p_vocab:    .skip 8
@@ -412,6 +415,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_lowmem
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_keep]
+    call streq
+    test eax, eax
+    jnz .Lopt_keep
 
     mov rdi, rbx
     lea rsi, [rip+opt_bench]
@@ -633,6 +642,21 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_keep:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rdi, [r13+r14*8]
+    call parse_u32
+    test edx, edx
+    jz arg_fail
+    cmp eax, 65536
+    ja arg_fail
+    shl rax, 20
+    mov [rip+keep_bytes], rax
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_bench:
     mov qword ptr [rip+bench_mode], 1
     inc r14
@@ -810,6 +834,33 @@ _start:
     call map_and_validate_q4
 
 .Lshards_ok:
+    # --keep-mb: prefix must not inherit MADV_SEQUENTIAL drop-behind,
+    # or the kernel evicts kept layers behind the read point each pass.
+    cmp qword ptr [rip+keep_bytes], 0
+    je .Lkeep_advice_done
+    cmp qword ptr [rip+low_mem], 0
+    jne .Lkeep_advice_done
+    mov rdi, [rip+base]
+    test rdi, rdi
+    jz .Lkeep_advice_done
+    mov rsi, [rip+keep_bytes]
+    cmp rsi, [rip+size]
+    jbe .Lkeep_len_ok
+    mov rsi, [rip+size]
+.Lkeep_len_ok:
+    mov edx, MADV_NORMAL
+    mov eax, SYS_MADVISE
+    syscall
+    cmp qword ptr [rip+q4_mode], 0
+    je .Lkeep_advice_done
+    mov rdi, [rip+base]
+    movabs rax, Q4_EMBED_ENC
+    add rdi, rax
+    mov esi, VOCAB*3024
+    mov edx, MADV_NORMAL
+    mov eax, SYS_MADVISE
+    syscall
+.Lkeep_advice_done:
     # Spawn worker pool if --threads > 1
     call start_worker_pool
     # Record cold_start_us = (now_ns - start_ns) / 1000 right after ELF+CPUID+mmap+pool setup
@@ -891,7 +942,13 @@ _start:
     add r12, rax
     call layer
     cmp qword ptr [rip+low_mem], 0
+    jne .Llayer_release
+    cmp qword ptr [rip+keep_bytes], 0
     je .Llayer_next
+    mov rax, [r12+15*8]             # layer end offset in source file
+    cmp rax, [rip+keep_bytes]
+    jbe .Llayer_next                # inside keep budget: stay resident
+.Llayer_release:
     call release_layer_pages
 .Llayer_next:
     inc r15

@@ -339,5 +339,8 @@ expect_rc 74 "q4-missing" "$BIN" --q4 "$TMP/nope.g4q" --layers 1 --tokens 2
 printf 'G4Q1' > "$TMP/bad.g4q"
 expect_rc 74 "q4-truncated" "$BIN" --q4 "$TMP/bad.g4q" --layers 1 --tokens 2
 expect_rc 74 "q4-dir" "$BIN" --q4 "$TMP" --layers 1 --tokens 2
+expect_rc 64 "keep-mb-alpha" "$BIN" --q4 "$TMP/x.g4q" --keep-mb abc --tokens 2
+expect_rc 64 "keep-mb-too-big" "$BIN" --q4 "$TMP/x.g4q" --keep-mb 65537 --tokens 2
+expect_rc 64 "keep-mb-missing" "$BIN" --q4 "$TMP/x.g4q" --tokens 2 --keep-mb
 
-printf 'CLI_LOADER_CHECKS=PASS cases=77 q4=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
+printf 'CLI_LOADER_CHECKS=PASS cases=80 q4=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"

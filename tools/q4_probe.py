@@ -1,8 +1,9 @@
-import json
+import json, os, sys
 import numpy as np
 from pathlib import Path
 
-root = Path('/workspace/gemma4-raw')
+root = Path(sys.argv[1] if len(sys.argv) > 1
+            else os.environ.get('G4_RAW_DIR', 'gemma4-raw'))
 index = {}
 for line in open('/tmp/tensors.jsonl'):
     r = json.loads(line)

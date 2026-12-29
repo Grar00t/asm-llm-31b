@@ -97,8 +97,12 @@ run_gemv:
     jmp         gemv_q4
 
 _start:
-    mov         eax, 2
     lea         rdi, [rip + path]
+    cmp         qword ptr [rsp], 2
+    jb          .Lopen_q4
+    mov         rdi, [rsp + 16]
+.Lopen_q4:
+    mov         eax, 2
     xor         esi, esi
     xor         edx, edx
     syscall
@@ -161,7 +165,7 @@ _start:
 mask15:
     .long 15,15,15,15,15,15,15,15
 path:
-    .asciz "/run/media/user/DATA/gemma4-31b-q4g64.g4q"
+    .asciz "gemma4-31b-q4g64.g4q"
 
     .section .bss
     .balign 32
