@@ -15,9 +15,12 @@ Anatomical measurements per event (all from real file bytes, zero faking):
 
 Audio: data-driven FM synthesis of the Beethoven 5 score events where timbre
 (FM modulation index, harmonic ratio, sub-octave drone, saturation warmth, and
-envelope decay) is deterministically driven by each event's measured G4Q1
-architecture (sliding vs full 5:1 cadence vs tied embed) and real block stats.
-Explicitly recorded as FM synthesis, not an OPL2 hardware capture.
+envelope decay) is deterministically driven by each event window's dominant
+architecture (sliding vs full 5:1 cadence vs tied embed — the clearest audible
+signal) and measured block stats. Explicitly recorded as FM synthesis, not an
+OPL2 hardware capture.
+Playback: `--play-receipt` performs a synchronized 67.00 s receipt replay of a
+completed full-file scan (not a live 67 s scan).
 Scope: language weights only; vision weights are not in G4Q1.
 """
 import argparse
