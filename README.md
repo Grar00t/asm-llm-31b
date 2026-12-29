@@ -93,8 +93,8 @@ python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة 
 Measured on `16 GB` RAM (`15 GiB` usable), NVMe (`12` threads, greedy 4-token Arabic prompt `"عاصمة السعودية هي"` -> `" الرياض. هل لديك"`, `--stop-id 106 --bench --quiet`). Times are `elapsed_ms` from `--bench`:
 
 - first run, `--low-mem`: `82.406 s`
-- repeat run, `--keep-mb 8192`: `36.171–36.254 s` (`peak_rss_kb=9382236`, safer default on this host)
-- repeat run, `--keep-mb 10240`: `34.503–34.868 s` (`peak_rss_kb=11516828`, near 11 GiB RSS)
+- repeat runs, `--keep-mb 8192`: `36.171–36.254 s` (`peak_rss_kb=9382236`, safer default on this host)
+- repeat runs, `--keep-mb 10240`: `34.503–34.868 s` (`peak_rss_kb=11517156`, near 11 GiB RSS)
 - ELF: `52,728` bytes (`12,754 B` `.text`), reproducible (`make verify`)
 
 ## Live 60-Layer Arabic Receipt, Q4 (SATA HDD, 16 GB RAM / 15 GiB Usable)
