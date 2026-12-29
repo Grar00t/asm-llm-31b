@@ -9,7 +9,7 @@
 
 **Zero-libc x86-64 assembly inference on Linux for a 60-layer 31B BF16/Q4 transformer (Gemma 4 31B layout).**
 
-`52,728 B reproducible static ELF` · `12,754 B .text` · `0 libc / 0 libpthread` · `31 µs setup` · `3.62 GB RSS for 62.5 GB BF16` · `1.02 GB RSS for 17.3 GB Q4` · `80/80 tests`
+`53,192 B reproducible static ELF` · `13,260 B .text` · `0 libc / 0 libpthread` · `31 µs setup` · `3.62 GB RSS for 62.5 GB BF16` · `1.02 GB RSS for 17.3 GB Q4` · `81/81 tests`
 
 </div>
 
@@ -17,7 +17,7 @@
 
 ## Why this exists
 
-- **Zero runtime stack**: `build/g4-run` is a `52,728`-byte bit-for-bit reproducible static x86-64 ELF (`12,754 B` `.text`, `-nostdlib -static -no-pie`, verified via `make verify`). `ldd` reports `not a dynamic executable` — no `libc`, no `libm`, no `libpthread`, no BLAS, no OpenMP, no Python runtime in the inference binary.
+- **Zero runtime stack**: `build/g4-run` is a `53,192`-byte bit-for-bit reproducible static x86-64 ELF (`13,260 B` `.text`, `-nostdlib -static -no-pie`, verified via `make verify`). `ldd` reports `not a dynamic executable` — no `libc`, no `libm`, no `libpthread`, no BLAS, no OpenMP, no Python runtime in the inference binary.
 - **62.5 GB model in 3.62 GB RAM**: maps raw BF16 `.safetensors` shards in `31 µs` via Linux syscalls (`open`, `fstat`, `mmap`, `madvise`, `clone`, `futex`, `sched_getaffinity`, `read`, `write`, `clock_gettime`, `getrusage`, `getrandom`, `exit_group`), evicting each completed layer with `--low-mem` (`MADV_DONTNEED`) so all 60 layers run on a 16 GB RAM host (`peak_rss_kb=3,800,704`).
 - **Q4 streaming path (`--q4`)**: `tools/convert_q4.py` packs the language model into one `17,269,264,384`-byte `G4Q1` file (group-64 asymmetric blocks: fp16 scale + fp16 min + 32 packed nibbles, norms kept raw BF16, vision tower excluded), verified tensor-by-tensor by `tools/verify_q4.py`. The runner dequantizes on the fly inside the GEMV (`x_perm` + group sums prepared once per matmul, shared by all workers); layer-1 hidden state vs BF16: `cos=0.9992..0.9995`, `rel=0.031..0.040`.
 - **Zero-download inspection**: run `make xray` (no 62 GB download needed) to inspect `ldd`, ELF segments, and the exact AVX2/FMA `bf16_to_f32` + `dot` disassembly, read [AUTOPSY.md](AUTOPSY.md) for the 5 layout details found in the safetensors bytes, or inspect [RECEIPTS.md](RECEIPTS.md) for SHA-256 digests and `strace` syscall receipts (`0` network syscalls).
@@ -33,7 +33,7 @@
         |  packed uint32 LE token IDs (pipe / stdin)
         v
   +-------------------------------------------------------------------+
-  |  build/g4-run  (52,728 B static x86-64 ELF, zero libc / pthread)  |
+  |  build/g4-run  (53,192 B static x86-64 ELF, zero libc / pthread)  |
   |                                                                   |
   |  CPUID (leaf 1 + leaf 7) + XGETBV guard (no SIGILL on old CPUs)   |
   |  sys_open + sys_fstat + sys_mmap + sys_madvise (SEQ/NORMAL/LOW)   |
@@ -61,13 +61,14 @@ Example `./build/g4-run --info` output:
 =================================================================
   gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)
 =================================================================
-  elf_bytes : 52728
+  elf_bytes : 53192
   isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)
   detected  : avx2=1 fma=1 f16c=1 os_ymm=1
   layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)
   rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)
   bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)
   q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)
+  kv-cache  : 60-layer sys_mmap incremental decode (--no-kv-cache to disable)
   threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)
   sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*
   vocab     : flat G4V1 mmap UTF-8 stream (--vocab)
@@ -95,7 +96,7 @@ Measured on `16 GB` RAM (`15 GiB` usable), NVMe (`12` threads, greedy 4-token Ar
 - first run, `--low-mem`: `82.406 s`
 - repeat runs, `--keep-mb 8192`: `36.171–36.254 s` (`peak_rss_kb=9382236`, safer default on this host)
 - repeat runs, `--keep-mb 10240`: `34.503–34.868 s` (`peak_rss_kb=11517156`, near 11 GiB RSS)
-- ELF: `52,728` bytes (`12,754 B` `.text`), reproducible (`make verify`)
+- ELF: `53,192` bytes (`13,260 B` `.text`), reproducible (`make verify`), with 60-layer `sys_mmap` KV-cache enabled by default (`--no-kv-cache` opt-out; warm 60-layer 4-token A/B: `38.883 s` with KV-cache vs `42.478 s` with `--no-kv-cache`, bit-exact output tokens, `+12.9 MiB` RSS)
 
 ## Live 60-Layer Arabic Receipt, Q4 (SATA HDD, 16 GB RAM / 15 GiB Usable)
 
@@ -135,14 +136,14 @@ printf '%s' 'عاصمة المملكة العربية السعودية هي' \
 
 | Artifact / Check | Verified Result | Size (bytes) |
 | --- | --- | ---: |
-| `build/g4-run` | Static ELF (`12,754 B` `.text`, `ldd`: `not a dynamic executable`), 60-layer CLI + CPUID + `madvise` (`--low-mem` / `--keep-mb`) + `sys_clone`/`futex` MT + `prefetcht0` + `--stop-id` + `G4V1` + `G4Q1` Q4 | 52,728 |
+| `build/g4-run` | Static ELF (`13,260 B` `.text`, `ldd`: `not a dynamic executable`), 60-layer CLI + CPUID + `madvise` (`--low-mem` / `--keep-mb`) + `sys_clone`/`futex` MT + `prefetcht0` + `sys_mmap` KV-cache (`--no-kv-cache`) + `--stop-id` + `G4V1` + `G4Q1` Q4 | 53,192 |
 | `g4_layer0/g4_layer0` | Static ELF (embeddings + sliding layer 0) | 12,432 |
 | `g4_layer_full/g4_layer_full` | Static ELF (standalone full-attention layer 5 / 59, `k=v`, prop RoPE) | 12,872 |
 | `g4_forward/g4_forward` | Static ELF (minimal 60-layer forward pass) | 22,152 |
 | `BF16_EXHAUSTIVE_65536` | `PASS` (`flushed=256`, `preserved=65280`, `min_norm=0x00800000`) | — |
 | `X87_POW2_THETA_1E6` | `PASS` (`hd512_j0=1`, `hd512_j63=0.0333762467`, `max_rel=5.474e-08`) | — |
-| `CLI_LOADER_CHECKS` | `PASS` (`80/80` cases: `--q4` loader/conflicts, `--keep-mb`, `--threads auto`, `--stop-id`, `--temp`, `--top-k`, `--low-mem`, `--vocab`, `--encode` pipe, `--info` CPUID, `--bench`, `ldd`) | — |
-| `REPRODUCIBLE_ELF` (`make verify`) | `PASS` (identical `sha256` across consecutive clean builds: `b82f88008962166540a5b0a289e5827f9b874a59319ecd0dc70976d594bb5838`) | — |
+| `CLI_LOADER_CHECKS` | `PASS` (`81/81` cases: `--q4` loader/conflicts, `--no-kv-cache`, `--keep-mb`, `--threads auto`, `--stop-id`, `--temp`, `--top-k`, `--low-mem`, `--vocab`, `--encode` pipe, `--info` CPUID, `--bench`, `ldd`) | — |
+| `REPRODUCIBLE_ELF` (`make verify`) | `PASS` (identical `sha256` across consecutive clean builds: `eb9f73d9f8c29d55b54db860427f65683a9c2d117147f0d146ee51a265f96129`) | — |
 | Multi-thread parity (`t1 == t4 == t6`) | `BIT_EXACT_MT_PARITY=PASS` (`cmp` bit-exact across `86,016` bytes; `cos=1.000000000000`, `rmse=1.242e-07` vs float64) | — |
 | Layer 5 full-attention unit check | `cos=1.000000000000`, `rmse/rms=9.082e-08`, `max_abs=7.629e-06` (`2 ULP` at `+72.00613`) | — |
 | Full 60-layer live Arabic pass (`g4-run`) | `"عاصمة السعودية هي"` -> `" الرياض."` (`mmap=62.5 GB`, **`peak_rss=3.62 GB`**, `12T`, `299.2 s` for 4 tokens) | — |

@@ -22,6 +22,8 @@
 .equ VOCAB,         262144
 .equ QMAX,          16384           # 32 heads x 512
 .equ KVMAX,         4096            # 16 x 256 or 4 x 512
+.equ KV_K_BYTES,    TMAX * KVMAX * 4 # 512 KiB per layer for K (512 KiB for V -> 1 MiB/layer)
+.equ KV_LAYER_BYTES,2 * KV_K_BYTES  # 1,048,576 B = 1 << 20
 .equ REC,           160             # layer_table record bytes (20 qwords)
 .equ LOW60,         0x0fffffffffffffff
 .equ EMBED_END,     EMBED_ENC + (VOCAB * H * 2)
@@ -130,6 +132,7 @@ opt_threads:  .asciz "--threads"
 val_auto:     .asciz "auto"
 opt_lowmem:   .asciz "--low-mem"
 opt_keep:     .asciz "--keep-mb"
+opt_nokv:     .asciz "--no-kv-cache"
 opt_bench:    .asciz "--bench"
 opt_out:      .asciz "--out"
 opt_quiet1:   .asciz "-q"
@@ -138,13 +141,13 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--no-kv-cache] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
 MSG m_det_f16," f16c="
 MSG m_det_ymm," os_ymm="
-MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)\n  kv-cache  : 60-layer sys_mmap incremental decode (--no-kv-cache to disable)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
 MSG m_noisa,  "error: CPU missing required ISA (need AVX2 + FMA + F16C + OS YMM support)\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
@@ -199,6 +202,11 @@ cpu_mask:   .skip 128
 isa_flags:  .skip 8
 numbuf:     .skip 24
 ntok:       .skip 8
+seq_len:    .skip 8
+pos_base:   .skip 8
+no_kv:      .skip 8
+kv_base:    .skip 8
+kv_len:     .skip 8
 nlayers:    .skip 8
 max_tokens: .skip 8
 stop_id:    .skip 8
@@ -258,6 +266,9 @@ scratch:    .skip 16
 c_hd:       .skip 8
 c_nkvh:     .skip 8
 c_nq:       .skip 8
+c_kv_k:     .skip 8
+c_kv_v:     .skip 8
+c_abst:     .skip 8
 c_nkv:      .skip 8
 c_gsh:      .skip 8
 c_half:     .skip 8
@@ -421,6 +432,12 @@ _start:
     call streq
     test eax, eax
     jnz .Lopt_keep
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_nokv]
+    call streq
+    test eax, eax
+    jnz .Lopt_nokv
 
     mov rdi, rbx
     lea rsi, [rip+opt_bench]
@@ -657,6 +674,11 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_nokv:
+    mov qword ptr [rip+no_kv], 1
+    inc r14
+    jmp .Larg_loop
+
 .Lopt_bench:
     mov qword ptr [rip+bench_mode], 1
     inc r14
@@ -890,14 +912,40 @@ _start:
 
 .Lgen_init:
     mov qword ptr [rip+gen_step], 0
+    mov rax, [rip+ntok]
+    mov [rip+seq_len], rax
+    mov qword ptr [rip+pos_base], 0
+    mov qword ptr [rip+kv_base], 0
+    mov qword ptr [rip+kv_len], 0
+    call rope_tables
+    cmp qword ptr [rip+max_tokens], 1
+    jbe .Lgen_loop
+    cmp qword ptr [rip+no_kv], 0
+    jne .Lgen_loop
+    # Allocate anonymous 60-layer KV-cache (nlayers * 1 MiB) via sys_mmap
+    mov rsi, [rip+nlayers]
+    shl rsi, 20
+    mov [rip+kv_len], rsi
+    mov eax, 9                      # sys_mmap
+    xor edi, edi
+    mov edx, 3                      # PROT_READ | PROT_WRITE
+    mov r10d, 0x22                  # MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js io_fail
+    mov [rip+kv_base], rax
 
 .Lgen_loop:
     # ---- embeddings ----
     LOG m_embed
     xor r13d, r13d
 .Lemb:
-    lea rax, [rip+tokens]
-    mov eax, [rax+r13*4]
+    mov rax, [rip+pos_base]
+    add rax, r13
+    lea rcx, [rip+tokens]
+    mov eax, [rcx+rax*4]
     cmp qword ptr [rip+q4_mode], 0
     jne .Lemb_q4
     imul rax, rax, H*2
@@ -932,7 +980,6 @@ _start:
     inc r13
     cmp r13, [rip+ntok]
     jb .Lemb
-    call rope_tables
 
     # ---- static 60-layer dispatch loop ----
     xor r15d, r15d
@@ -1056,12 +1103,21 @@ _start:
     jae .Lgen_close
 
     # Append predicted token to context window (slide window by 1 if at TMAX)
-    mov rcx, [rip+ntok]
+    mov rcx, [rip+seq_len]
     cmp rcx, TMAX
     jae .Lslide_ctx
     lea rax, [rip+tokens]
     mov [rax+rcx*4], r13d
     inc rcx
+    mov [rip+seq_len], rcx
+    cmp qword ptr [rip+kv_base], 0
+    je .Ladv_recompute
+    lea rax, [rcx-1]
+    mov [rip+pos_base], rax
+    mov qword ptr [rip+ntok], 1
+    jmp .Lgen_loop
+.Ladv_recompute:
+    mov qword ptr [rip+pos_base], 0
     mov [rip+ntok], rcx
     jmp .Lgen_loop
 
@@ -1071,6 +1127,9 @@ _start:
     mov ecx, TMAX - 1
     rep movsd
     mov [rip+tokens+(TMAX-1)*4], r13d
+    mov qword ptr [rip+seq_len], TMAX
+    mov qword ptr [rip+pos_base], 0
+    mov qword ptr [rip+ntok], TMAX
     jmp .Lgen_loop
 
 .Lgen_close:
@@ -1081,6 +1140,14 @@ _start:
     syscall
 
 .Lafter_run:
+    mov rdi, [rip+kv_base]
+    test rdi, rdi
+    jz .Lno_kv_unmap
+    mov rsi, [rip+kv_len]
+    mov eax, SYS_MUNMAP
+    syscall
+    mov qword ptr [rip+kv_base], 0
+.Lno_kv_unmap:
     call stop_worker_pool
     cmp qword ptr [rip+bench_mode], 0
     je .Ldone_ok
@@ -2398,6 +2465,36 @@ layer:
     lea rdi, [rip+k]
     mov rsi, [rip+c_nkvh]
     call rope_apply
+    mov rax, [rip+kv_base]
+    test rax, rax
+    jz .Lkv_direct
+    mov rdx, r15
+    shl rdx, 20                     # layer * KV_LAYER_BYTES (1 MiB)
+    add rax, rdx
+    mov [rip+c_kv_k], rax
+    lea rdx, [rax+KV_K_BYTES]
+    mov [rip+c_kv_v], rdx
+    mov r8, [rip+pos_base]
+    imul r8, [rip+c_nkv]
+    shl r8, 2
+    lea rsi, [rip+k]
+    lea rdi, [rax+r8]
+    mov rcx, [rip+ntok]
+    imul rcx, [rip+c_nkv]
+    rep movsd
+    lea rsi, [rip+v]
+    mov rdi, [rip+c_kv_v]
+    add rdi, r8
+    mov rcx, [rip+ntok]
+    imul rcx, [rip+c_nkv]
+    rep movsd
+    jmp .Lkv_ready
+.Lkv_direct:
+    lea rax, [rip+k]
+    mov [rip+c_kv_k], rax
+    lea rax, [rip+v]
+    mov [rip+c_kv_v], rax
+.Lkv_ready:
     call attention
     FIELD rdi, 9
     lea rsi, [rip+att]
@@ -3251,7 +3348,7 @@ angle_table:
     lea rdi, [rdi+rdx*4]
     lea rsi, [rsi+rdx*4]
     inc r8
-    cmp r8, [rip+ntok]
+    cmp r8, TMAX
     jb .Lat_pos
     ret
 
@@ -3281,7 +3378,8 @@ rope_apply:
     mov rbx, [rip+c_half]
     xor r8d, r8d
 .Lra_pos:
-    mov rax, r8
+    mov rax, [rip+pos_base]
+    add rax, r8
     imul rax, rbx
     shl rax, 2
     mov r10, [rip+c_cos]
@@ -3328,6 +3426,9 @@ attention:
     shl rbp, 2
     xor r12d, r12d
 .Lat_t:
+    mov rax, [rip+pos_base]
+    add rax, r12
+    mov [rip+c_abst], rax
     xor r13d, r13d
 .Lat_h:
     mov rax, r12
@@ -3345,7 +3446,7 @@ attention:
     mov rax, r15
     imul rax, [rip+c_nkv]
     shl rax, 2
-    lea rdi, [rip+k]
+    mov rdi, [rip+c_kv_k]
     add rdi, rax
     add rdi, r14
     mov rsi, rbx
@@ -3354,7 +3455,7 @@ attention:
     lea rax, [rip+scores]
     vmovss [rax+r15*4], xmm0
     inc r15
-    cmp r15, r12
+    cmp r15, [rip+c_abst]
     jbe .Lat_score
     lea rax, [rip+scores]
     vmovss xmm1, [rax]
@@ -3362,7 +3463,7 @@ attention:
 .Lat_max:
     vmaxss xmm1, xmm1, [rax+rcx*4]
     inc rcx
-    cmp rcx, r12
+    cmp rcx, [rip+c_abst]
     jbe .Lat_max
     vxorps xmm2, xmm2, xmm2
     xor ecx, ecx
@@ -3375,7 +3476,7 @@ attention:
     fstp dword ptr [rax+rcx*4]
     vaddss xmm2, xmm2, [rax+rcx*4]
     inc rcx
-    cmp rcx, r12
+    cmp rcx, [rip+c_abst]
     jbe .Lat_exp
     mov rax, r12
     shl rax, 5
@@ -3399,7 +3500,7 @@ attention:
     mov rax, r15
     imul rax, [rip+c_nkv]
     shl rax, 2
-    lea rsi, [rip+v]
+    mov rsi, [rip+c_kv_v]
     add rsi, rax
     add rsi, r14
     xor ecx, ecx
@@ -3411,7 +3512,7 @@ attention:
     cmp ecx, [rip+c_hd]
     jb .Lat_acc
     inc r15
-    cmp r15, r12
+    cmp r15, [rip+c_abst]
     jbe .Lat_v
     inc r13
     cmp r13, 32

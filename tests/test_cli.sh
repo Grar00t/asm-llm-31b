@@ -35,7 +35,7 @@ if [ "$info_out" != "$ver_out" ]; then
     exit 1
 fi
 case "$info_out" in
-    *"elf_bytes :"*"detected  : avx2=1 fma=1 f16c=1 os_ymm=1"*"q4        : G4Q1"*"G4V1"*) ;;
+    *"elf_bytes :"*"detected  : avx2=1 fma=1 f16c=1 os_ymm=1"*"q4        : G4Q1"*"kv-cache  :"*"G4V1"*) ;;
     *) printf 'FAIL info content:\n%s\n' "$info_out" >&2; exit 1 ;;
 esac
 
@@ -73,6 +73,7 @@ expect_rc 74 "low-mem-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 
 expect_rc 74 "topk-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --top-k 16 --low-mem --tokens 2
 expect_rc 74 "threads-valid-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --threads 4 --tokens 2
 expect_rc 74 "threads-auto-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --threads auto --tokens 2
+expect_rc 74 "no-kv-cache-loader" "$BIN" --shard1 "$TMP/nope1.safetensors" --layers 1 --no-kv-cache --tokens 2
 
 # 5. Safetensors shard loader negative controls (rc=74)
 expect_rc 74 "missing-shard" "$BIN" --shard1 "$TMP/nope.safetensors" --layers 1 --tokens 2
@@ -343,4 +344,4 @@ expect_rc 64 "keep-mb-alpha" "$BIN" --q4 "$TMP/x.g4q" --keep-mb abc --tokens 2
 expect_rc 64 "keep-mb-too-big" "$BIN" --q4 "$TMP/x.g4q" --keep-mb 65537 --tokens 2
 expect_rc 64 "keep-mb-missing" "$BIN" --q4 "$TMP/x.g4q" --tokens 2 --keep-mb
 
-printf 'CLI_LOADER_CHECKS=PASS cases=80 q4=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
+printf 'CLI_LOADER_CHECKS=PASS cases=81 q4=PASS kvcache=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"

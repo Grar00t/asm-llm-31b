@@ -13,19 +13,20 @@ ldd build/g4-run
 ```
 
 Observed output:
-- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=b82f88008962166540a5b0a289e5827f9b874a59319ecd0dc70976d594bb5838 bytes=52728 ldd=not_a_dynamic_executable`
+- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=eb9f73d9f8c29d55b54db860427f65683a9c2d117147f0d146ee51a265f96129 bytes=53192 ldd=not_a_dynamic_executable`
 - `file build/g4-run`: `ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped`
 - `ldd build/g4-run`: `not a dynamic executable`
 - Unit & CLI gates inside `make verify`:
   - `BF16_EXHAUSTIVE_65536=PASS flushed=256 preserved=65280 neg_zero=0x00000000 min_sub=0x00000000 min_norm=0x00800000`
   - `X87_POW2_THETA_1E6=PASS hd512_j0=1 hd512_j63=0.0333762467 max_rel=5.474e-08`
-  - `CLI_LOADER_CHECKS=PASS cases=80 q4=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=12 stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS ldd=not_a_dynamic_executable`
+  - `CLI_LOADER_CHECKS=PASS cases=81 q4=PASS kvcache=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=12 stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS ldd=not_a_dynamic_executable`
 - Static ELF sizes:
-  - `build/g4-run`: `52,728` bytes
+  - `build/g4-run`: `53,192` bytes (`13,260` bytes `.text`)
   - `g4_layer0/g4_layer0`: `12,432` bytes
   - `g4_layer_full/g4_layer_full`: `12,872` bytes
   - `g4_forward/g4_forward`: `22,152` bytes
 - ISA guard (`--info` CPUID check): `avx2=1 fma=1 f16c=1 os_ymm=1`
+- KV-cache parity (`--q4`, 60 layers, 4 greedy tokens, warm cache, `--keep-mb 8192`): default `sys_mmap` KV-cache (`38,883 ms`) vs `--no-kv-cache` (`42,478 ms`) produces bit-identical output tokens (`+12.9 MiB` RSS).
 
 ## 2. Weight & Vocabulary Input Digests
 
@@ -56,7 +57,7 @@ Observed output:
   ```text
   BENCH binary_bytes=52728 mmap_bytes=17269264384 peak_rss_kb=9378884 cold_start_us=1311 threads=12 elapsed_ms=112754 tok_per_sec=0.03
   ```
-- Note on timing: `elapsed_ms=112754` covers 4 autoregressive 60-layer tokens (~`28.2 s/token`) while running under `strace -f` with `--keep-mb 8192` (`peak_rss_kb=9378884` ≈ `8.94 GiB` RSS).
+- Note on timing: `elapsed_ms=112754` covers 4 autoregressive 60-layer tokens (~`28.2 s/token`, captured on the `52,728`-byte pre-KV-cache build) while running under `strace -f` with `--keep-mb 8192` (`peak_rss_kb=9378884` ≈ `8.94 GiB` RSS).
 - Network syscalls recorded in `g4-net.strace` across all 12 threads: **`0`** (all 12 threads exited with status `0`; zero `socket`, `connect`, `sendto`, `recvfrom`, `bind`, `listen`, `accept`, or `setsockopt` calls).
 
 ## 4. Full Linux Syscall Inventory (`strace -f -c`)
