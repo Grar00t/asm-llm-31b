@@ -2,15 +2,16 @@
 # 31B BF16 transformer inference. AVX2/FMA + x87, raw Linux syscalls only.
 #
 # Usage:
-#   g4-run --weights <dir> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
-#   g4-run --q4 <file.g4q> [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
-#   g4-run --shard1 <s1> [--shard2 <s2>] [--layers 1..60] [--tokens id1,id2,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--bench] [--out file] [--quiet]
+#   g4-run --q4 <file.g4q> --vocab <file.g4v> --prompt <TEXT|-> [--chat] [--no-think] [--system TEXT] [--max-tokens N] [--threads auto] [--keep-mb N] [--trace-tokens] [--bench] [--quiet]
+#   g4-run --q4 <file.g4q> --vocab <file.g4v> --repl [--no-think] [--system TEXT] [--max-tokens N] [--threads auto] [--keep-mb N] [--trace-tokens] [--quiet]
+#   g4-run --weights <dir> | --shard1 <s1> [--shard2 <s2>] | --q4 <file.g4q> [--layers 1..60] [--tokens id1,... | --prompt TEXT|-] ...
+#   g4-run --vocab <file.g4v> --prompt <TEXT|-> --encode-only [--chat] [--no-think] [--system TEXT] [--no-bos]
 #   g4-run --logits-in <file> [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab file] [--threads 1..64|auto] [--out file]
 #
 # Exit codes:
 #   0  = success
 #   64 = invalid CLI arguments / usage
-#   65 = invalid token input (count not in 1..32, bad syntax, or id >= 262144)
+#   65 = invalid token input (count not in 1..512, bad syntax, or id >= 262144)
 #   74 = shard I/O error, non-regular file, malformed safetensors header, or truncated tensor bounds
 .intel_syntax noprefix
 .include "g4_table.s"
@@ -18,12 +19,26 @@
 
 .equ H,             5376
 .equ FF,            21504
-.equ TMAX,          32
+.equ TMAX,          32              # per-batch activation buffer rows
+.equ CTX_MAX,       512             # full context window (chunked prefill + KV-cache)
+.equ PROMPT_CAP,    16384           # UTF-8 stdin/REPL prompt buffer bytes
 .equ VOCAB,         262144
 .equ QMAX,          16384           # 32 heads x 512
 .equ KVMAX,         4096            # 16 x 256 or 4 x 512
-.equ KV_K_BYTES,    TMAX * KVMAX * 4 # 512 KiB per layer for K (512 KiB for V -> 1 MiB/layer)
-.equ KV_LAYER_BYTES,2 * KV_K_BYTES  # 1,048,576 B = 1 << 20
+.equ KV_K_BYTES,    CTX_MAX * KVMAX * 4 # 8 MiB per layer for K (8 MiB for V -> 16 MiB/layer)
+.equ KV_LAYER_BYTES,2 * KV_K_BYTES  # 16,777,216 B = 1 << 24
+.equ TOK_EOS,       1
+.equ TOK_BOS,       2
+.equ TOK_CH_OPEN,   100             # <|channel>
+.equ TOK_CH_CLOSE,  101             # <channel|>
+.equ TOK_TURN_OPEN, 105             # <|turn>
+.equ TOK_TURN_CLOSE,106             # <turn|>
+.equ TOK_NL,        107             # \n
+.equ TOK_BYTE_BASE, 238             # <0x00>..<0xFF> contiguous 256-byte fallback table
+.equ TOK_USER,      2364            # user
+.equ TOK_MODEL,     4368            # model
+.equ TOK_SYSTEM,    9731            # system
+.equ TOK_THOUGHT,   45518           # thought
 .equ REC,           160             # layer_table record bytes (20 qwords)
 .equ LOW60,         0x0fffffffffffffff
 .equ EMBED_END,     EMBED_ENC + (VOCAB * H * 2)
@@ -122,6 +137,18 @@ opt_shard2:   .asciz "--shard2"
 opt_q4:       .asciz "--q4"
 opt_layers:   .asciz "--layers"
 opt_tokens:   .asciz "--tokens"
+opt_prompt:   .asciz "--prompt"
+opt_system:   .asciz "--system"
+opt_chat:     .asciz "--chat"
+opt_nothink:  .asciz "--no-think"
+opt_nobos:    .asciz "--no-bos"
+opt_enconly:  .asciz "--encode-only"
+opt_repl:     .asciz "--repl"
+opt_tracetok: .asciz "--trace-tokens"
+val_dash:     .asciz "-"
+cmd_quit:     .asciz "/quit"
+cmd_exit:     .asciz "/exit"
+cmd_reset:    .asciz "/reset"
 opt_maxtok:   .asciz "--max-tokens"
 opt_stopid:   .asciz "--stop-id"
 opt_temp:     .asciz "--temp"
@@ -142,24 +169,34 @@ sfx_s1:       .asciz "/model-00001-of-00002.safetensors"
 sfx_s2:       .asciz "/model-00002-of-00002.safetensors"
 p_self_exe:   .asciz "/proc/self/exe"
 
-MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,...] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--no-kv-cache] [--bench] [--out FILE] [--quiet] [--info]\n"
+MSG m_usage,  "usage: g4-run (--weights DIR | --shard1 S1 [--shard2 S2] | --q4 FILE | --logits-in FILE) [--layers 1..60] [--tokens ID,... | --prompt TEXT|-] [--chat] [--no-think] [--system TEXT] [--no-bos] [--repl] [--encode-only] [--max-tokens N] [--stop-id ID] [--temp F] [--top-k 1..64] [--seed U64] [--vocab FILE] [--threads 1..64|auto] [--low-mem] [--keep-mb N] [--no-kv-cache] [--trace-tokens] [--bench] [--out FILE] [--quiet] [--info]\n"
 MSG m_info1,  "=================================================================\n  gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)\n=================================================================\n  elf_bytes : "
 MSG m_info2,  "\n  isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)\n  detected  : avx2="
 MSG m_det_fma," fma="
 MSG m_det_f16," f16c="
 MSG m_det_ymm," os_ymm="
-MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)\n  kv-cache  : 60-layer sys_mmap incremental decode (--no-kv-cache to disable)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 stream (--vocab)\n=================================================================\n"
+MSG m_info3,  "\n  layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)\n  rope      : sliding 1e4/256 | full proportional 1e6/512 (j<64)\n  bf16      : pre-FMA exp==0 flush to +0.0 (65536/65536 checked)\n  q4        : G4Q1 g64 asymmetric blocks, raw norms (--q4 FILE)\n  kv-cache  : 60-layer sys_mmap 512-ctx chunked prefill (--no-kv-cache to disable)\n  threads   : 1..64 via raw sys_clone + sys_futex (zero pthread)\n  sampler   : greedy (--temp 0) | --top-k 1..64 + xorshift64*\n  vocab     : flat G4V1 mmap UTF-8 encode+decode (--vocab --prompt --chat --repl)\n=================================================================\n"
 MSG m_noisa,  "error: CPU missing required ISA (need AVX2 + FMA + F16C + OS YMM support)\n"
 MSG m_argerr, "error: invalid or incomplete CLI arguments (use --help)\n"
 MSG m_io,     "error: cannot open/map input or write output\n"
 MSG m_badfmt, "error: invalid or truncated safetensors/q4/vocab/logits file (failed magic/header/bounds check)\n"
-MSG m_tok,    "error: need 1..32 token ids in 0..262143 (via --tokens or uint32 LE stdin)\n"
+MSG m_tok,    "error: need 1..512 token ids in 0..262143 (via --prompt --vocab, --tokens, or uint32 LE stdin)\n"
 MSG m_embed,  "embedding    262144 x 5376\n"
 MSG m_layer,  "layer "
 MSG m_slide,  "  sliding  hd=256 kv=16\n"
 MSG m_full,   "  full     hd=512 kv=4 k=v\n"
 MSG m_head,   "final norm + tied head (262144 x 5376, softcap 30)\n"
 MSG m_next,   "next_token_id="
+MSG m_enc1,   "encoded_tokens="
+MSG m_enc2,   " ids="
+MSG m_comma,  ","
+MSG m_tr1,    "[tok "
+MSG m_tr2,    " id="
+MSG m_tr3,    " ms="
+MSG m_tr4,    "]\n"
+MSG m_rprompt,"\n> "
+MSG m_rreset, "[ctx reset]\n"
+MSG m_rtoobig,"[prompt exceeds 512 tokens]\n"
 MSG m_bench1, "BENCH binary_bytes="
 MSG m_bench2, " mmap_bytes="
 MSG m_bench_r," peak_rss_kb="
@@ -188,13 +225,14 @@ xperm:      .skip TMAX*FF*4
 gsums:      .skip TMAX*336*4
 wvec:       .skip H*4
 logits:     .skip VOCAB*4
-cosS:       .skip TMAX*128*4
-sinS:       .skip TMAX*128*4
-cosF:       .skip TMAX*256*4
-sinF:       .skip TMAX*256*4
+cosS:       .skip CTX_MAX*128*4
+sinS:       .skip CTX_MAX*128*4
+cosF:       .skip CTX_MAX*256*4
+sinF:       .skip CTX_MAX*256*4
 invf:       .skip 256*4
-scores:     .skip TMAX*4
-tokens:     .skip TMAX*4+4
+scores:     .skip CTX_MAX*4
+tokens:     .skip CTX_MAX*4+4
+prompt_buf: .skip PROMPT_CAP+4
 path1:      .skip PATH_CAP
 path2:      .skip PATH_CAP
 statb:      .skip 144
@@ -203,6 +241,7 @@ cpu_mask:   .skip 128
 isa_flags:  .skip 8
 numbuf:     .skip 24
 ntok:       .skip 8
+prompt_ntok:.skip 8
 seq_len:    .skip 8
 pos_base:   .skip 8
 no_kv:      .skip 8
@@ -210,10 +249,21 @@ kv_base:    .skip 8
 kv_len:     .skip 8
 nlayers:    .skip 8
 max_tokens: .skip 8
+max_tok_set:.skip 8
 stop_id:    .skip 8
 bench_mode: .skip 8
 gen_step:   .skip 8
+step_t0_ns: .skip 8
 out_fd:     .skip 8
+p_prompt:   .skip 8
+p_system:   .skip 8
+chat_mode:  .skip 8
+no_think:   .skip 8
+no_bos:     .skip 8
+encode_only:.skip 8
+repl_mode:  .skip 8
+trace_tok:  .skip 8
+turn_count: .skip 8
 t0_ns:      .skip 8
 start_ns:   .skip 8
 cold_us:    .skip 8
@@ -452,6 +502,54 @@ _start:
     test eax, eax
     jnz .Lopt_out
 
+    mov rdi, rbx
+    lea rsi, [rip+opt_prompt]
+    call streq
+    test eax, eax
+    jnz .Lopt_prompt
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_system]
+    call streq
+    test eax, eax
+    jnz .Lopt_system
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_chat]
+    call streq
+    test eax, eax
+    jnz .Lopt_chat
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_nothink]
+    call streq
+    test eax, eax
+    jnz .Lopt_nothink
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_nobos]
+    call streq
+    test eax, eax
+    jnz .Lopt_nobos
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_enconly]
+    call streq
+    test eax, eax
+    jnz .Lopt_enconly
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_repl]
+    call streq
+    test eax, eax
+    jnz .Lopt_repl
+
+    mov rdi, rbx
+    lea rsi, [rip+opt_tracetok]
+    call streq
+    test eax, eax
+    jnz .Lopt_tracetok
+
     jmp arg_fail
 
 .Lset_quiet:
@@ -548,6 +646,7 @@ _start:
     cmp eax, MAX_GEN_CAP
     ja arg_fail
     mov [rip+max_tokens], rax
+    mov qword ptr [rip+max_tok_set], 1
     inc r14
     jmp .Larg_loop
 
@@ -694,6 +793,55 @@ _start:
     inc r14
     jmp .Larg_loop
 
+.Lopt_prompt:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_prompt], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_system:
+    inc r14
+    cmp r14, r12
+    jae arg_fail
+    mov rax, [r13+r14*8]
+    mov [rip+p_system], rax
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_chat:
+    mov qword ptr [rip+chat_mode], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_nothink:
+    mov qword ptr [rip+no_think], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_nobos:
+    mov qword ptr [rip+no_bos], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_enconly:
+    mov qword ptr [rip+encode_only], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_repl:
+    mov qword ptr [rip+repl_mode], 1
+    mov qword ptr [rip+chat_mode], 1
+    inc r14
+    jmp .Larg_loop
+
+.Lopt_tracetok:
+    mov qword ptr [rip+trace_tok], 1
+    inc r14
+    jmp .Larg_loop
+
 .Larg_done:
     # Startup CPUID guard: fail cleanly (rc=72) instead of SIGILL if AVX2/FMA/F16C/OS_YMM missing
     call detect_isa
@@ -728,6 +876,53 @@ _start:
     call map_and_validate_vocab
 .Lno_vocab:
 
+    # Validate --prompt / --chat / --no-think / --system / --repl / --encode-only combinations
+    cmp qword ptr [rip+p_prompt], 0
+    je .Lchk_enconly
+    cmp qword ptr [rip+p_tokens], 0
+    jne arg_fail
+    cmp qword ptr [rip+vocab_base], 0
+    je arg_fail
+.Lchk_enconly:
+    cmp qword ptr [rip+encode_only], 0
+    je .Lchk_repl_args
+    cmp qword ptr [rip+p_prompt], 0
+    je arg_fail
+    cmp qword ptr [rip+vocab_base], 0
+    je arg_fail
+    cmp qword ptr [rip+repl_mode], 0
+    jne arg_fail
+    call encode_cli_prompt
+    call emit_encoded_tokens
+    xor edi, edi
+    jmp exit
+.Lchk_repl_args:
+    cmp qword ptr [rip+p_system], 0
+    je .Lchk_nothink_arg
+    cmp qword ptr [rip+chat_mode], 0
+    je arg_fail
+.Lchk_nothink_arg:
+    cmp qword ptr [rip+no_think], 0
+    je .Lchk_repl_mode
+    cmp qword ptr [rip+chat_mode], 0
+    je arg_fail
+.Lchk_repl_mode:
+    cmp qword ptr [rip+repl_mode], 0
+    je .Lchk_logitsin
+    cmp qword ptr [rip+vocab_base], 0
+    je arg_fail
+    cmp qword ptr [rip+p_prompt], 0
+    jne arg_fail
+    cmp qword ptr [rip+p_tokens], 0
+    jne arg_fail
+    cmp qword ptr [rip+no_kv], 0
+    jne arg_fail
+    cmp qword ptr [rip+nlayers], 60
+    jne arg_fail
+    cmp qword ptr [rip+max_tok_set], 0
+    jne .Lchk_logitsin
+    mov qword ptr [rip+max_tokens], 128
+.Lchk_logitsin:
     # Standalone --logits-in mode: validate raw FP32 logits file and run sampling/vocab loop directly
     mov rdi, [rip+p_logitsin]
     test rdi, rdi
@@ -755,8 +950,15 @@ _start:
     cmp qword ptr [rip+nlayers], 60
     jne arg_fail
 .Lchk_tok_src:
+    cmp qword ptr [rip+repl_mode], 0
+    jne .Ltokens_ready
 
-    # Parse tokens early (either --tokens CSV or uint32 LE stdin)
+    # Parse tokens early (--prompt via asm G4V1 encoder, --tokens CSV, or uint32 LE stdin)
+    cmp qword ptr [rip+p_prompt], 0
+    je .Lchk_csv_tok
+    call encode_cli_prompt
+    jmp .Ltokens_ready
+.Lchk_csv_tok:
     mov rdi, [rip+p_tokens]
     test rdi, rdi
     jz .Lread_stdin_tokens
@@ -766,11 +968,11 @@ _start:
 .Lread_stdin_tokens:
     xor ebx, ebx
 .Lrd_tok:
-    xor eax, eax                    # read(0, tokens + ebx, TMAX*4+4 - ebx)
+    xor eax, eax                    # read(0, tokens + ebx, CTX_MAX*4+4 - ebx)
     xor edi, edi
     lea rsi, [rip+tokens]
     add rsi, rbx
-    mov edx, TMAX*4+4
+    mov edx, CTX_MAX*4+4
     sub edx, ebx
     jz bad_tokens
     syscall
@@ -786,9 +988,10 @@ _start:
     jnz bad_tokens
     shr ebx, 2
     jz bad_tokens
-    cmp ebx, TMAX
+    cmp ebx, CTX_MAX
     ja bad_tokens
     mov [rip+ntok], rbx
+    mov [rip+seq_len], rbx
     xor ecx, ecx
 .Lchk_tok:
     lea rax, [rip+tokens]
@@ -799,6 +1002,13 @@ _start:
     jb .Lchk_tok
 
 .Ltokens_ready:
+    cmp qword ptr [rip+repl_mode], 0
+    jne .Ltok_kv_ok
+    cmp qword ptr [rip+no_kv], 0
+    je .Ltok_kv_ok
+    cmp qword ptr [rip+seq_len], TMAX
+    ja bad_tokens
+.Ltok_kv_ok:
     cmp qword ptr [rip+q4_mode], 0
     jne .Lmap_q4
     # Pre-compute exact required byte extents for layers 0..nlayers-1
@@ -913,19 +1123,25 @@ _start:
 
 .Lgen_init:
     mov qword ptr [rip+gen_step], 0
-    mov rax, [rip+ntok]
-    mov [rip+seq_len], rax
+    mov qword ptr [rip+turn_count], 0
+    mov rax, [rip+seq_len]
+    mov [rip+prompt_ntok], rax
     mov qword ptr [rip+pos_base], 0
     mov qword ptr [rip+kv_base], 0
     mov qword ptr [rip+kv_len], 0
     call rope_tables
-    cmp qword ptr [rip+max_tokens], 1
-    jbe .Lgen_loop
     cmp qword ptr [rip+no_kv], 0
-    jne .Lgen_loop
-    # Allocate anonymous 60-layer KV-cache (nlayers * 1 MiB) via sys_mmap
+    jne .Lkv_alloc_skip
+    cmp qword ptr [rip+repl_mode], 0
+    jne .Lkv_alloc_do
+    cmp qword ptr [rip+max_tokens], 1
+    ja .Lkv_alloc_do
+    cmp qword ptr [rip+seq_len], TMAX
+    jbe .Lkv_alloc_skip
+.Lkv_alloc_do:
+    # Allocate anonymous 60-layer 512-ctx KV-cache (nlayers * 16 MiB, demand-paged) via sys_mmap
     mov rsi, [rip+nlayers]
-    shl rsi, 20
+    shl rsi, 24
     mov [rip+kv_len], rsi
     mov eax, 9                      # sys_mmap
     xor edi, edi
@@ -937,8 +1153,75 @@ _start:
     test rax, rax
     js io_fail
     mov [rip+kv_base], rax
+.Lkv_alloc_skip:
+    cmp qword ptr [rip+repl_mode], 0
+    jne .Lrepl_turn
+    call now_ns
+    mov [rip+step_t0_ns], rax
+    jmp .Lgen_loop
+
+.Lrepl_turn:
+    SAY 2, m_rprompt
+    call read_repl_line             # -> rax = len (-1 on EOF)
+    test rax, rax
+    js .Lgen_close
+    jz .Lrepl_turn
+    mov r14, rax                    # save line len
+    lea rdi, [rip+prompt_buf]
+    lea rsi, [rip+cmd_quit]
+    call streq
+    test eax, eax
+    jnz .Lgen_close
+    lea rdi, [rip+prompt_buf]
+    lea rsi, [rip+cmd_exit]
+    call streq
+    test eax, eax
+    jnz .Lgen_close
+    lea rdi, [rip+prompt_buf]
+    lea rsi, [rip+cmd_reset]
+    call streq
+    test eax, eax
+    jz .Lrepl_encode
+    mov qword ptr [rip+seq_len], 0
+    mov qword ptr [rip+pos_base], 0
+    mov qword ptr [rip+turn_count], 0
+    SAY 2, m_rreset
+    jmp .Lrepl_turn
+.Lrepl_encode:
+    mov rbx, [rip+seq_len]          # save old seq_len for rollback if overflow
+    lea rsi, [rip+prompt_buf]
+    mov rdx, r14
+    call encode_chat_turn
+    test eax, eax
+    jnz .Lrepl_start
+    # Context full: reset KV-cache and retry fresh turn from position 0
+    mov qword ptr [rip+seq_len], 0
+    mov qword ptr [rip+pos_base], 0
+    mov qword ptr [rip+turn_count], 0
+    SAY 2, m_rreset
+    lea rsi, [rip+prompt_buf]
+    mov rdx, r14
+    call encode_chat_turn
+    test eax, eax
+    jnz .Lrepl_start
+    mov qword ptr [rip+seq_len], 0
+    mov qword ptr [rip+pos_base], 0
+    SAY 2, m_rtoobig
+    jmp .Lrepl_turn
+.Lrepl_start:
+    mov qword ptr [rip+gen_step], 0
+    call now_ns
+    mov [rip+step_t0_ns], rax
 
 .Lgen_loop:
+    # Chunked prefill / incremental decode: process min(seq_len - pos_base, TMAX) tokens
+    mov rax, [rip+seq_len]
+    sub rax, [rip+pos_base]
+    cmp rax, TMAX
+    jbe .Lchunk_ok
+    mov eax, TMAX
+.Lchunk_ok:
+    mov [rip+ntok], rax
     # ---- embeddings ----
     LOG m_embed
     xor r13d, r13d
@@ -1034,6 +1317,12 @@ _start:
     cmp r15, [rip+nlayers]
     jb .Llayer_loop
 .Llayer_loop_end:
+    # Advance pos_base past this processed chunk; if more prompt tokens remain, prefill next chunk
+    mov rax, [rip+pos_base]
+    add rax, [rip+ntok]
+    mov [rip+pos_base], rax
+    cmp rax, [rip+seq_len]
+    jb .Lgen_loop
 
     cmp qword ptr [rip+nlayers], 60
     je .Lhead
@@ -1099,18 +1388,55 @@ _start:
     mov rcx, VOCAB
     call select_token_from_logits   # -> r13 = chosen token id
 
-    # Stop immediately on --stop-id (e.g. 1=<eos>, 106=<turn|>) without emitting stop token
+    # Stop immediately on --stop-id (and in --chat/--repl mode on <turn|>=106 or <eos>=1)
     cmp r13, [rip+stop_id]
-    je .Lgen_close
-
+    je .Lturn_stop_clean
+    cmp qword ptr [rip+chat_mode], 0
+    je .Lchk_trace
+    cmp r13, TOK_TURN_CLOSE
+    je .Lturn_stop_clean
+    cmp r13, TOK_EOS
+    je .Lturn_stop_clean
+.Lchk_trace:
+    cmp qword ptr [rip+trace_tok], 0
+    je .Lemit_chosen
+    call now_ns
+    mov rbx, rax
+    sub rax, [rip+step_t0_ns]
+    jns .Ltr_pos
+    xor eax, eax
+.Ltr_pos:
+    mov [rip+step_t0_ns], rbx
+    xor edx, edx
+    mov rcx, 1000000
+    div rcx
+    mov r14, rax                    # step_ms
+    SAY 2, m_tr1
+    mov rax, [rip+gen_step]
+    inc rax
+    mov edi, 2
+    call write_num_fd
+    SAY 2, m_tr2
+    mov rax, r13
+    mov edi, 2
+    call write_num_fd
+    SAY 2, m_tr3
+    mov rax, r14
+    mov edi, 2
+    call write_num_fd
+    SAY 2, m_tr4
+.Lemit_chosen:
     # Emit decoded UTF-8 token via --vocab if loaded, else next_token_id=<id>\n
     mov rax, r13
     call emit_token_output
 
     cmp qword ptr [rip+max_tokens], 1
     ja .Lgen_multi
+    cmp qword ptr [rip+repl_mode], 0
+    jne .Lgen_multi
 
     # Single-step mode: optionally save full logits to --out file
+    mov qword ptr [rip+gen_step], 1
     cmp qword ptr [rip+p_out], 0
     je .Lafter_run
     lea rsi, [rip+logits]
@@ -1133,9 +1459,22 @@ _start:
     inc rax
     mov [rip+gen_step], rax
     cmp rax, [rip+max_tokens]
-    jae .Lgen_close
+    jae .Lturn_stop_emitted
 
-    # Append predicted token to context window (slide window by 1 if at TMAX)
+    cmp qword ptr [rip+kv_base], 0
+    je .Ladv_nokv
+    # KV-cache path: append predicted token up to CTX_MAX (512)
+    mov rcx, [rip+seq_len]
+    cmp rcx, CTX_MAX
+    jae .Lturn_stop_clean
+    lea rax, [rip+tokens]
+    mov [rax+rcx*4], r13d
+    inc rcx
+    mov [rip+seq_len], rcx
+    jmp .Lgen_loop
+
+.Ladv_nokv:
+    # --no-kv-cache path: recompute full TMAX=32 window (slide by 1 if at TMAX)
     mov rcx, [rip+seq_len]
     cmp rcx, TMAX
     jae .Lslide_ctx
@@ -1143,15 +1482,7 @@ _start:
     mov [rax+rcx*4], r13d
     inc rcx
     mov [rip+seq_len], rcx
-    cmp qword ptr [rip+kv_base], 0
-    je .Ladv_recompute
-    lea rax, [rcx-1]
-    mov [rip+pos_base], rax
-    mov qword ptr [rip+ntok], 1
-    jmp .Lgen_loop
-.Ladv_recompute:
     mov qword ptr [rip+pos_base], 0
-    mov [rip+ntok], rcx
     jmp .Lgen_loop
 
 .Lslide_ctx:
@@ -1162,8 +1493,24 @@ _start:
     mov [rip+tokens+(TMAX-1)*4], r13d
     mov qword ptr [rip+seq_len], TMAX
     mov qword ptr [rip+pos_base], 0
-    mov qword ptr [rip+ntok], TMAX
     jmp .Lgen_loop
+
+.Lturn_stop_emitted:
+    # Last token r13 was emitted on max_tokens boundary; append it to REPL KV context
+    cmp qword ptr [rip+repl_mode], 0
+    je .Lgen_close
+    mov eax, r13d
+    call append_token_id
+.Lturn_stop_clean:
+    cmp qword ptr [rip+repl_mode], 0
+    je .Lgen_close
+    SAY 1, m_nl
+    mov eax, TOK_TURN_CLOSE
+    call append_token_id
+    mov eax, TOK_NL
+    call append_token_id
+    inc qword ptr [rip+turn_count]
+    jmp .Lrepl_turn
 
 .Lgen_close:
     mov rdi, [rip+out_fd]
@@ -2111,13 +2458,13 @@ parse_u32:
 .Lp32_ret:
     ret
 
-# parse_tokens_csv(rdi=str): fills tokens[] and ntok, jumps to bad_tokens on error
+# parse_tokens_csv(rdi=str): fills tokens[], ntok, seq_len; jumps to bad_tokens on error
 parse_tokens_csv:
     xor r8d, r8d                    # count
     cmp byte ptr [rdi], 0
     je bad_tokens
 .Lcsv_tok:
-    cmp r8d, TMAX
+    cmp r8d, CTX_MAX
     jae bad_tokens
     xor eax, eax
     xor ecx, ecx
@@ -2153,6 +2500,399 @@ parse_tokens_csv:
     jmp .Lcsv_tok
 .Lcsv_done:
     mov [rip+ntok], r8
+    mov [rip+seq_len], r8
+    ret
+
+# ---- pure x86-64 assembly UTF-8 tokenizer over mapped G4V1 vocab ----
+# cstrlen(rdi=str) -> rax=len
+cstrlen:
+    xor eax, eax
+.Lcsl_loop:
+    cmp byte ptr [rdi+rax], 0
+    je .Lcsl_ret
+    inc rax
+    jmp .Lcsl_loop
+.Lcsl_ret:
+    ret
+
+# append_token_id(eax=tid) -> eax=1 ok / 0 overflow
+append_token_id:
+    mov rcx, [rip+seq_len]
+    cmp rcx, CTX_MAX
+    jae .Lati_full
+    lea rdx, [rip+tokens]
+    mov [rdx+rcx*4], eax
+    inc rcx
+    mov [rip+seq_len], rcx
+    mov eax, 1
+    ret
+.Lati_full:
+    xor eax, eax
+    ret
+
+# encode_utf8_append(rsi=utf8_ptr, rdx=utf8_len) -> eax=1 ok / 0 overflow
+# Normal-first greedy longest-match over G4V1 vocab_base/vocab_pool with exact
+# 256-byte fallback (238 + byte for full 262,144 Gemma 4 vocab, unk=3 for tiny vocabs).
+encode_utf8_append:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                     # [rsp]=utf8_ptr, [rsp+8]=utf8_len, [rsp+16]=pos
+    mov [rsp], rsi
+    mov [rsp+8], rdx
+    mov qword ptr [rsp+16], 0
+    mov r14, [rip+vocab_base]
+    add r14, 16                     # r14 = G4V1 index table (off:u32, len:u32)
+    mov r15, [rip+vocab_pool]       # r15 = G4V1 string pool
+    mov rbp, [rip+vocab_cnt]        # rbp = vocab_cnt
+.Leua_pos:
+    mov r12, [rsp+16]               # pos
+    cmp r12, [rsp+8]
+    jae .Leua_ok
+    mov r13, [rsp]
+    add r13, r12                    # r13 = cur_ptr = utf8_ptr + pos
+    mov r9, [rsp+8]
+    sub r9, r12                     # r9  = rem = utf8_len - pos
+    movzx r8d, byte ptr [r13]       # r8b = first_byte
+    xor r10d, r10d                  # best_len = 0
+    xor r11d, r11d                  # best_tid = 0
+    mov ebx, 107                    # real Gemma 4 vocab starts normal pieces at 107
+    cmp rbp, VOCAB
+    je .Leua_scan
+    mov ebx, 4                      # small test vocab: skip 0..3 (<pad>,<eos>,<bos>,<unk>)
+    cmp rbp, 4
+    ja .Leua_scan
+    xor ebx, ebx
+.Leua_scan:
+    cmp rbx, rbp
+    jae .Leua_emit
+    cmp rbp, VOCAB
+    jne .Leua_chk_ent
+    cmp rbx, TOK_BYTE_BASE
+    jne .Leua_chk_ent
+    mov ebx, 494                    # skip 238..493 byte-fallback table during normal match
+    jmp .Leua_scan
+.Leua_chk_ent:
+    mov eax, dword ptr [r14+rbx*8+4] # entry_len
+    cmp rax, r10
+    jbe .Leua_next                  # must strictly beat best_len (lowest tid wins ties)
+    cmp rax, r9
+    ja .Leua_next                   # longer than remaining input
+    mov ecx, dword ptr [r14+rbx*8]  # entry_off
+    lea rdi, [r15+rcx]              # piece_ptr
+    cmp byte ptr [rdi], r8b
+    jne .Leua_next                  # 1-cycle first-byte fast reject
+    mov ecx, 1
+.Leua_cmp:
+    cmp rcx, rax
+    jae .Leua_hit
+    mov dl, byte ptr [rdi+rcx]
+    cmp dl, byte ptr [r13+rcx]
+    jne .Leua_next
+    inc rcx
+    jmp .Leua_cmp
+.Leua_hit:
+    mov r10, rax                    # best_len = entry_len
+    mov r11, rbx                    # best_tid = tid
+.Leua_next:
+    inc rbx
+    jmp .Leua_scan
+.Leua_emit:
+    test r10, r10
+    jnz .Leua_have_match
+    # Byte fallback: 100% lossless for full Gemma 4 vocab (238 + byte)
+    mov r10d, 1
+    cmp rbp, VOCAB
+    jne .Leua_fb_small
+    lea r11d, [r8+TOK_BYTE_BASE]
+    jmp .Leua_have_match
+.Leua_fb_small:
+    mov r11d, 3
+    cmp rbp, 3
+    ja .Leua_have_match
+    xor r11d, r11d
+.Leua_have_match:
+    mov eax, r11d
+    call append_token_id
+    test eax, eax
+    jz .Leua_fail
+    add [rsp+16], r10               # pos += best_len
+    jmp .Leua_pos
+.Leua_ok:
+    mov eax, 1
+    jmp .Leua_ret
+.Leua_fail:
+    xor eax, eax
+.Leua_ret:
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+# encode_chat_turn(rsi=user_ptr, rdx=user_len) -> eax=1 ok / 0 overflow
+# Emits Gemma 4 IT native turn framing into tokens[seq_len...].
+encode_chat_turn:
+    push r12
+    push r13
+    mov r12, rsi
+    mov r13, rdx
+    cmp qword ptr [rip+vocab_cnt], VOCAB
+    jne .Lect_fail
+    cmp qword ptr [rip+turn_count], 0
+    jne .Lect_user
+    cmp qword ptr [rip+no_bos], 0
+    jne .Lect_sys
+    mov eax, TOK_BOS
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+.Lect_sys:
+    mov rdi, [rip+p_system]
+    test rdi, rdi
+    jz .Lect_user
+    mov eax, TOK_TURN_OPEN
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_SYSTEM
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov rdi, [rip+p_system]
+    call cstrlen
+    mov rsi, [rip+p_system]
+    mov rdx, rax
+    call encode_utf8_append
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_TURN_CLOSE
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+.Lect_user:
+    mov eax, TOK_TURN_OPEN
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_USER
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov rsi, r12
+    mov rdx, r13
+    call encode_utf8_append
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_TURN_CLOSE
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_TURN_OPEN
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_MODEL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    cmp qword ptr [rip+no_think], 0
+    je .Lect_ok
+    mov eax, TOK_CH_OPEN
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_THOUGHT
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_NL
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+    mov eax, TOK_CH_CLOSE
+    call append_token_id
+    test eax, eax
+    jz .Lect_fail
+.Lect_ok:
+    mov eax, 1
+    jmp .Lect_ret
+.Lect_fail:
+    xor eax, eax
+.Lect_ret:
+    pop r13
+    pop r12
+    ret
+
+# encode_cli_prompt(): reads --prompt (literal or "-" from stdin) and encodes into tokens[]
+encode_cli_prompt:
+    push rbx
+    push r12
+    mov qword ptr [rip+seq_len], 0
+    mov qword ptr [rip+turn_count], 0
+    mov rdi, [rip+p_prompt]
+    lea rsi, [rip+val_dash]
+    call streq
+    test eax, eax
+    jz .Lecp_arg
+    # Read UTF-8 prompt from stdin into prompt_buf
+    xor ebx, ebx
+.Lecp_rd:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip+prompt_buf]
+    add rsi, rbx
+    mov edx, PROMPT_CAP
+    sub edx, ebx
+    jz bad_tokens
+    syscall
+    cmp rax, -4
+    je .Lecp_rd
+    test rax, rax
+    js bad_tokens
+    jz .Lecp_rd_done
+    add rbx, rax
+    jmp .Lecp_rd
+.Lecp_rd_done:
+    test rbx, rbx
+    jz bad_tokens
+    lea r12, [rip+prompt_buf]
+    jmp .Lecp_have
+.Lecp_arg:
+    mov r12, [rip+p_prompt]
+    mov rdi, r12
+    call cstrlen
+    mov rbx, rax
+    test rbx, rbx
+    jz bad_tokens
+.Lecp_have:
+    cmp qword ptr [rip+chat_mode], 0
+    je .Lecp_raw
+    mov rsi, r12
+    mov rdx, rbx
+    call encode_chat_turn
+    test eax, eax
+    jz bad_tokens
+    jmp .Lecp_done
+.Lecp_raw:
+    cmp qword ptr [rip+no_bos], 0
+    jne .Lecp_raw_enc
+    mov eax, TOK_BOS
+    call append_token_id
+    test eax, eax
+    jz bad_tokens
+.Lecp_raw_enc:
+    mov rsi, r12
+    mov rdx, rbx
+    call encode_utf8_append
+    test eax, eax
+    jz bad_tokens
+.Lecp_done:
+    mov rax, [rip+seq_len]
+    test rax, rax
+    jz bad_tokens
+    mov [rip+ntok], rax
+    pop r12
+    pop rbx
+    ret
+
+# emit_encoded_tokens(): prints "encoded_tokens=N ids=id1,id2,...\n" to stdout
+emit_encoded_tokens:
+    push rbx
+    push r12
+    SAY 1, m_enc1
+    mov rax, [rip+seq_len]
+    mov r12, rax
+    mov edi, 1
+    call write_num_fd
+    SAY 1, m_enc2
+    xor ebx, ebx
+.Leet_loop:
+    cmp rbx, r12
+    jae .Leet_nl
+    test rbx, rbx
+    jz .Leet_num
+    SAY 1, m_comma
+.Leet_num:
+    lea rax, [rip+tokens]
+    mov eax, dword ptr [rax+rbx*4]
+    mov edi, 1
+    call write_num_fd
+    inc rbx
+    jmp .Leet_loop
+.Leet_nl:
+    SAY 1, m_nl
+    pop r12
+    pop rbx
+    ret
+
+# read_repl_line() -> rax = byte len (0=empty, -1=EOF); NUL-terminates prompt_buf
+read_repl_line:
+    push rbx
+    xor ebx, ebx
+.Lrrl_loop:
+    xor eax, eax
+    xor edi, edi
+    lea rsi, [rip+prompt_buf]
+    add rsi, rbx
+    mov edx, 1
+    syscall
+    cmp rax, -4
+    je .Lrrl_loop
+    test rax, rax
+    js .Lrrl_eof
+    jz .Lrrl_eof
+    lea rsi, [rip+prompt_buf]
+    movzx eax, byte ptr [rsi+rbx]
+    cmp al, '\n'
+    je .Lrrl_done
+    cmp ebx, PROMPT_CAP - 1
+    jae .Lrrl_loop                  # drain excess bytes until newline
+    inc rbx
+    jmp .Lrrl_loop
+.Lrrl_eof:
+    test rbx, rbx
+    jnz .Lrrl_done
+    mov rax, -1
+    pop rbx
+    ret
+.Lrrl_done:
+    lea rsi, [rip+prompt_buf]
+    test rbx, rbx
+    jz .Lrrl_term
+    cmp byte ptr [rsi+rbx-1], '\r'
+    jne .Lrrl_term
+    dec rbx
+.Lrrl_term:
+    mov byte ptr [rsi+rbx], 0
+    mov rax, rbx
+    pop rbx
     ret
 
 # emit_output(rsi=buf, rdx=bytes): writes to --out file if set, else stdout
@@ -2374,9 +3114,12 @@ emit_bench_report:
     xor r14d, r14d                  # centi_tps = 0
     test r13, r13
     jz .Lbr_print_tps
-    mov rax, [rip+ntok]
+    mov rax, [rip+prompt_ntok]
     cmp qword ptr [rip+nlayers], 60
     jne .Lbr_mul_tps
+    mov rax, [rip+gen_step]
+    test rax, rax
+    jnz .Lbr_mul_tps
     mov rax, [rip+max_tokens]
 .Lbr_mul_tps:
     mov rcx, 100000000
@@ -2558,7 +3301,7 @@ layer:
     test rax, rax
     jz .Lkv_direct
     mov rdx, r15
-    shl rdx, 20                     # layer * KV_LAYER_BYTES (1 MiB)
+    shl rdx, 24                     # layer * KV_LAYER_BYTES (16 MiB for CTX_MAX=512)
     add rax, rdx
     mov [rip+c_kv_k], rax
     lea rdx, [rax+KV_K_BYTES]
@@ -3795,7 +4538,7 @@ angle_table:
     lea rdi, [rdi+rdx*4]
     lea rsi, [rsi+rdx*4]
     inc r8
-    cmp r8, TMAX
+    cmp r8, CTX_MAX
     jb .Lat_pos
     ret
 
