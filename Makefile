@@ -22,6 +22,7 @@ test: all tests/test_bf16_flush tests/test_x87_pow2
 	./tests/test_bf16_flush
 	./tests/test_x87_pow2
 	sh tests/test_cli.sh ./build/g4-run
+	python3 tests/test_layer5_fp64.py
 	@for bin in build/g4-run g4_layer0/g4_layer0 g4_layer_full/g4_layer_full g4_forward/g4_forward; do \
 		if readelf -d "$$bin" 2>/dev/null | grep -q "(NEEDED)"; then \
 			echo "FAIL: $$bin has dynamic dependencies" >&2; exit 1; \

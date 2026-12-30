@@ -50,6 +50,7 @@
 .equ SYS_GETRANDOM, 318
 .equ MADV_SEQ,      2
 .equ MADV_NORMAL,   0
+.equ MADV_WILLNEED, 3
 .equ MADV_DONTNEED, 4
 .equ CLONE_FLAGS,   0x10F00         # CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
 .equ FUTEX_WAIT_P,  128             # FUTEX_WAIT_PRIVATE
@@ -982,11 +983,42 @@ _start:
     jb .Lemb
 
     # ---- static 60-layer dispatch loop ----
+    # Async prefetch Layer 0 before entering the loop (overlaps embedding/setup)
+    cmp qword ptr [rip+nlayers], 0
+    je .Llayer_loop_end
+    mov rdi, [rip+p_table]
+    call maybe_prefetch_layer
     xor r15d, r15d
 .Llayer_loop:
     imul r12, r15, REC
     mov rax, [rip+p_table]
     add r12, rax
+    # Async layer-ahead prefetch: madvise(MADV_WILLNEED) on layer L+1 while computing layer L
+    lea rax, [r15+1]
+    cmp rax, [rip+nlayers]
+    jae .Lchk_head_prefetch
+    lea rdi, [r12+REC]
+    call maybe_prefetch_layer
+    jmp .Lrun_layer
+.Lchk_head_prefetch:
+    cmp qword ptr [rip+nlayers], 60
+    jne .Lrun_layer
+    cmp qword ptr [rip+q4_mode], 0
+    je .Lrun_layer
+    cmp qword ptr [rip+gen_step], 0
+    je .Ldo_head_prefetch
+    cmp qword ptr [rip+low_mem], 0
+    jne .Ldo_head_prefetch
+    cmp qword ptr [rip+keep_bytes], 0
+    jne .Lrun_layer
+.Ldo_head_prefetch:
+    mov rdi, [rip+base]
+    mov rcx, [rip+size]
+    movabs rax, Q4_EMBED_ENC
+    mov rdx, rax
+    add rdx, VOCAB*3024
+    call madvise_willneed_span
+.Lrun_layer:
     call layer
     cmp qword ptr [rip+low_mem], 0
     jne .Llayer_release
@@ -1001,6 +1033,7 @@ _start:
     inc r15
     cmp r15, [rip+nlayers]
     jb .Llayer_loop
+.Llayer_loop_end:
 
     cmp qword ptr [rip+nlayers], 60
     je .Lhead
@@ -1888,6 +1921,62 @@ map_and_validate_shard:
     pop rbx
     ret
 
+# maybe_prefetch_layer(rdi = layer_table record): async MADV_WILLNEED unless already kept resident
+maybe_prefetch_layer:
+    cmp qword ptr [rip+gen_step], 0
+    je .Lmpl_do
+    cmp qword ptr [rip+low_mem], 0
+    jne .Lmpl_do
+    cmp qword ptr [rip+keep_bytes], 0
+    je .Lmpl_do
+    mov rax, [rdi+15*8]             # shard 0 end offset
+    cmp rax, [rip+keep_bytes]
+    ja .Lmpl_do
+    cmp qword ptr [rdi+16*8], 0     # if shard 1 present, still prefetch shard 1
+    je .Lmpl_ret
+.Lmpl_do:
+    push rbx
+    mov rbx, rdi
+    # Shard 0 span: start=[rbx+17*8], end=[rbx+15*8]
+    mov rdi, [rip+base]
+    mov rcx, [rip+size]
+    mov rax, [rbx+17*8]
+    mov rdx, [rbx+15*8]
+    call madvise_willneed_span
+    # Shard 1 span: start=[rbx+18*8], end=[rbx+16*8]
+    mov rdi, [rip+base+8]
+    mov rcx, [rip+size+8]
+    mov rax, [rbx+18*8]
+    mov rdx, [rbx+16*8]
+    call madvise_willneed_span
+    pop rbx
+.Lmpl_ret:
+    ret
+
+# madvise_willneed_span(rdi=base, rcx=map_size, rax=start_off, rdx=end_off)
+madvise_willneed_span:
+    test rdi, rdi
+    jz .Lmwn_ret
+    cmp rdx, rax
+    jbe .Lmwn_ret
+    and rax, -4096                  # round start DOWN to 4096-byte page boundary
+    add rdx, 4095                   # round end UP to 4096-byte page boundary
+    and rdx, -4096
+    cmp rdx, rcx
+    jbe .Lmwn_len
+    mov rdx, rcx
+.Lmwn_len:
+    cmp rdx, rax
+    jbe .Lmwn_ret
+    add rdi, rax                    # addr = base + page_start
+    mov rsi, rdx
+    sub rsi, rax                    # len  = page_end - page_start
+    mov edx, MADV_WILLNEED
+    mov eax, SYS_MADVISE
+    syscall
+.Lmwn_ret:
+    ret
+
 # release_layer_pages(r12 = layer_table record): madvise(MADV_DONTNEED) on interior full pages of layer weights
 release_layer_pages:
     push rbx
@@ -2669,91 +2758,280 @@ prep_q4_x:
     pop rbx
     ret
 
-.macro Q4CHUNK boff, xoff, acce, acco
-    vmovq       xmm4, [rdi + \boff]
-    vpmovzxbd   ymm4, xmm4
-    vpand       ymm5, ymm4, [rip + q4_mask15]
+# Fused YMM 4-bit nibble unpack (vpmovzxbd directly into YMM + register mask15)
+# with deferred per-group scale FMA. Exact same accumulation order as dot_q4_row2
+# and dot_q4_row_4tok so --threads 1..64 are bit-identical on any odd row slice.
+.macro Q4CHUNK_INIT boff, xoff
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
     vpsrld      ymm6, ymm4, 4
     vcvtdq2ps   ymm5, ymm5
     vcvtdq2ps   ymm6, ymm6
-    vmulps      ymm5, ymm5, ymm2
-    vmulps      ymm6, ymm6, ymm2
-    vfmadd231ps \acce, ymm5, [rsi + \xoff]
-    vfmadd231ps \acco, ymm6, [rsi + \xoff + 128]
+    vmulps      ymm9, ymm5, [rsi + \xoff]
+    vfmadd231ps ymm9, ymm6, [rsi + \xoff + 128]
+.endm
+
+.macro Q4CHUNK_FMA boff, xoff
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vfmadd231ps ymm9, ymm5, [rsi + \xoff]
+    vfmadd231ps ymm9, ymm6, [rsi + \xoff + 128]
 .endm
 
 # dot_q4_row(rdi=blocks, rsi=xperm, rdx=gsums, rcx=groups) -> xmm0.
 # Block: fp16 scale, fp16 min, 32 packed nibbles (even low, odd high).
-# Clobbers rax, rcx, rdi, rsi, rdx, ymm0-12. Preserves rbx, rbp, r8-r15.
+# Clobbers rax, rcx, rdi, rsi, rdx, ymm0-15. Preserves rbx, rbp, r8-r15.
 dot_q4_row:
+    vmovdqa     ymm15, [rip + q4_mask15]
     vxorps      ymm7, ymm7, ymm7
-    vxorps      ymm8, ymm8, ymm8
-    vxorps      ymm9, ymm9, ymm9
-    vxorps      ymm10, ymm10, ymm10
     vxorps      xmm11, xmm11, xmm11
 .Lq4_group:
-    mov         eax, [rdi]
-    vmovd       xmm1, eax
-    vcvtph2ps   ymm1, xmm1
+    prefetcht0  [rdi + 288]
+    vmovd       xmm1, dword ptr [rdi]
+    vcvtph2ps   xmm1, xmm1
     vbroadcastss ymm2, xmm1
     vpermilps   xmm3, xmm1, 1
-    vbroadcastss ymm3, xmm3
-    movss       xmm12, [rdx]
-    vfmadd231ss xmm11, xmm3, xmm12
-    Q4CHUNK 4, 0, ymm7, ymm8
-    Q4CHUNK 12, 32, ymm9, ymm10
-    Q4CHUNK 20, 64, ymm7, ymm8
-    Q4CHUNK 28, 96, ymm9, ymm10
+    vfmadd231ss xmm11, xmm3, dword ptr [rdx]
+    Q4CHUNK_INIT 4,  0
+    Q4CHUNK_FMA  12, 32
+    Q4CHUNK_FMA  20, 64
+    Q4CHUNK_FMA  28, 96
+    vfmadd231ps ymm7, ymm2, ymm9
     add         rdi, 36
     add         rsi, 256
     add         rdx, 4
     dec         rcx
     jnz         .Lq4_group
-    vaddps      ymm7, ymm7, ymm8
-    vaddps      ymm9, ymm9, ymm10
-    vaddps      ymm7, ymm7, ymm9
     vextractf128 xmm8, ymm7, 1
     vaddps      xmm7, xmm7, xmm8
     vhaddps     xmm7, xmm7, xmm7
     vhaddps     xmm7, xmm7, xmm7
-    addss       xmm7, xmm11
-    vmovaps     xmm0, xmm7
+    vaddss      xmm0, xmm7, xmm11
     ret
 
-.macro Q4DEQ boff, doff
-    vmovd       xmm4, [rsi + \boff]
-    vpmovzxbd   xmm4, xmm4
-    vpand       xmm5, xmm4, [rip + q4_mask15]
-    vpsrld      xmm6, xmm4, 4
-    vcvtdq2ps   xmm5, xmm5
-    vcvtdq2ps   xmm6, xmm6
-    vmulps      xmm5, xmm5, xmm2
-    vaddps      xmm5, xmm5, xmm3
-    vmulps      xmm6, xmm6, xmm2
-    vaddps      xmm6, xmm6, xmm3
-    vunpcklps   xmm7, xmm5, xmm6
-    vunpckhps   xmm8, xmm5, xmm6
-    vmovups     [rdi + \doff], xmm7
-    vmovups     [rdi + \doff + 16], xmm8
+# 2-row tiled fused YMM Q4 dot: shares xperm and gsums loads across 2 weight rows.
+.macro Q4CHUNK2_INIT boff, xoff
+    vmovups     ymm0, [rsi + \xoff]
+    vmovups     ymm1, [rsi + \xoff + 128]
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vmulps      ymm13, ymm5, ymm0
+    vpmovzxbd   ymm4, qword ptr [r8 + \boff]
+    vpand       ymm2, ymm4, ymm15
+    vpsrld      ymm3, ymm4, 4
+    vcvtdq2ps   ymm2, ymm2
+    vcvtdq2ps   ymm3, ymm3
+    vmulps      ymm14, ymm2, ymm0
+    vfmadd231ps ymm13, ymm6, ymm1
+    vfmadd231ps ymm14, ymm3, ymm1
 .endm
 
-# dequant_q4_row(rsi=blocks, rdi=dst, rcx=groups): natural-order floats.
-dequant_q4_row:
-.Ldq_group:
-    mov         eax, [rsi]
-    vmovd       xmm1, eax
+.macro Q4CHUNK2_FMA boff, xoff
+    vmovups     ymm0, [rsi + \xoff]
+    vmovups     ymm1, [rsi + \xoff + 128]
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vfmadd231ps ymm13, ymm5, ymm0
+    vpmovzxbd   ymm4, qword ptr [r8 + \boff]
+    vpand       ymm2, ymm4, ymm15
+    vpsrld      ymm3, ymm4, 4
+    vcvtdq2ps   ymm2, ymm2
+    vcvtdq2ps   ymm3, ymm3
+    vfmadd231ps ymm14, ymm2, ymm0
+    vfmadd231ps ymm13, ymm6, ymm1
+    vfmadd231ps ymm14, ymm3, ymm1
+.endm
+
+# dot_q4_row2(rdi=blocks0, r8=blocks1, rsi=xperm, rdx=gsums, rcx=groups) -> xmm0=row0, xmm1=row1
+# Clobbers rax, rcx, rdi, rsi, rdx, r8, ymm0-15. Preserves rbx, rbp, r9-r15.
+dot_q4_row2:
+    vmovdqa     ymm15, [rip + q4_mask15]
+    vxorps      ymm7, ymm7, ymm7
+    vxorps      ymm8, ymm8, ymm8
+    vxorps      xmm11, xmm11, xmm11
+    vxorps      xmm12, xmm12, xmm12
+.Lq4r2_group:
+    prefetcht0  [rdi + 288]
+    prefetcht0  [r8 + 288]
+    vmovss      xmm0, dword ptr [rdx]
+    vmovd       xmm1, dword ptr [rdi]
     vcvtph2ps   xmm1, xmm1
-    vbroadcastss xmm2, xmm1
+    vbroadcastss ymm9, xmm1
+    vpermilps   xmm2, xmm1, 1
+    vfmadd231ss xmm11, xmm2, xmm0
+    vmovd       xmm1, dword ptr [r8]
+    vcvtph2ps   xmm1, xmm1
+    vbroadcastss ymm10, xmm1
+    vpermilps   xmm2, xmm1, 1
+    vfmadd231ss xmm12, xmm2, xmm0
+    Q4CHUNK2_INIT 4,  0
+    Q4CHUNK2_FMA  12, 32
+    Q4CHUNK2_FMA  20, 64
+    Q4CHUNK2_FMA  28, 96
+    vfmadd231ps ymm7, ymm9, ymm13
+    vfmadd231ps ymm8, ymm10, ymm14
+    add         rdi, 36
+    add         r8, 36
+    add         rsi, 256
+    add         rdx, 4
+    dec         rcx
+    jnz         .Lq4r2_group
+    vextractf128 xmm2, ymm7, 1
+    vaddps      xmm7, xmm7, xmm2
+    vhaddps     xmm7, xmm7, xmm7
+    vhaddps     xmm7, xmm7, xmm7
+    vaddss      xmm0, xmm7, xmm11
+    vextractf128 xmm2, ymm8, 1
+    vaddps      xmm8, xmm8, xmm2
+    vhaddps     xmm8, xmm8, xmm8
+    vhaddps     xmm8, xmm8, xmm8
+    vaddss      xmm1, xmm8, xmm12
+    ret
+
+# 4-token fused YMM Q4 dot: unpacks each nibble group ONCE across 4 tokens.
+.macro Q4CHUNK4_INIT boff, xoff
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vmulps      ymm11, ymm5, [rsi + \xoff]
+    vmulps      ymm12, ymm5, [r10 + \xoff]
+    vmulps      ymm13, ymm5, [r11 + \xoff]
+    vmulps      ymm14, ymm5, [rax + \xoff]
+    vfmadd231ps ymm11, ymm6, [rsi + \xoff + 128]
+    vfmadd231ps ymm12, ymm6, [r10 + \xoff + 128]
+    vfmadd231ps ymm13, ymm6, [r11 + \xoff + 128]
+    vfmadd231ps ymm14, ymm6, [rax + \xoff + 128]
+.endm
+
+.macro Q4CHUNK4_FMA boff, xoff
+    vpmovzxbd   ymm4, qword ptr [rdi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vfmadd231ps ymm11, ymm5, [rsi + \xoff]
+    vfmadd231ps ymm12, ymm5, [r10 + \xoff]
+    vfmadd231ps ymm13, ymm5, [r11 + \xoff]
+    vfmadd231ps ymm14, ymm5, [rax + \xoff]
+    vfmadd231ps ymm11, ymm6, [rsi + \xoff + 128]
+    vfmadd231ps ymm12, ymm6, [r10 + \xoff + 128]
+    vfmadd231ps ymm13, ymm6, [r11 + \xoff + 128]
+    vfmadd231ps ymm14, ymm6, [rax + \xoff + 128]
+.endm
+
+# dot_q4_row_4tok(rdi=blocks, rsi=xperm0, rdx=gsums0, rcx=groups, r8=x_stride_bytes, r9=g_stride_bytes)
+# Returns 4 token dot products in xmm0, xmm1, xmm2, xmm3.
+# Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, ymm0-15. Preserves rbx, rbp, r12-r15.
+dot_q4_row_4tok:
+    sub         rsp, 16
+    vxorps      xmm0, xmm0, xmm0
+    vmovups     [rsp], xmm0
+    lea         r10, [rsi + r8]
+    lea         r11, [r10 + r8]
+    lea         rax, [r11 + r8]
+    vmovdqa     ymm15, [rip + q4_mask15]
+    vxorps      ymm7, ymm7, ymm7
+    vxorps      ymm8, ymm8, ymm8
+    vxorps      ymm9, ymm9, ymm9
+    vxorps      ymm10, ymm10, ymm10
+.Lq4t4_group:
+    prefetcht0  [rdi + 288]
+    vmovd       xmm1, dword ptr [rdi]
+    vcvtph2ps   xmm1, xmm1
+    vbroadcastss ymm2, xmm1
     vpermilps   xmm3, xmm1, 1
-    vbroadcastss xmm3, xmm3
-    Q4DEQ 4, 0
-    Q4DEQ 8, 32
-    Q4DEQ 12, 64
-    Q4DEQ 16, 96
-    Q4DEQ 20, 128
-    Q4DEQ 24, 160
-    Q4DEQ 28, 192
-    Q4DEQ 32, 224
+    vmovss      xmm0, [rsp]
+    vfmadd231ss xmm0, xmm3, dword ptr [rdx]
+    vmovss      [rsp], xmm0
+    vmovss      xmm0, [rsp + 4]
+    vfmadd231ss xmm0, xmm3, dword ptr [rdx + r9]
+    vmovss      [rsp + 4], xmm0
+    lea         r8, [rdx + r9*2]
+    vmovss      xmm0, [rsp + 8]
+    vfmadd231ss xmm0, xmm3, dword ptr [r8]
+    vmovss      [rsp + 8], xmm0
+    vmovss      xmm0, [rsp + 12]
+    vfmadd231ss xmm0, xmm3, dword ptr [r8 + r9]
+    vmovss      [rsp + 12], xmm0
+    Q4CHUNK4_INIT 4,  0
+    Q4CHUNK4_FMA  12, 32
+    Q4CHUNK4_FMA  20, 64
+    Q4CHUNK4_FMA  28, 96
+    vfmadd231ps ymm7,  ymm2, ymm11
+    vfmadd231ps ymm8,  ymm2, ymm12
+    vfmadd231ps ymm9,  ymm2, ymm13
+    vfmadd231ps ymm10, ymm2, ymm14
+    add         rdi, 36
+    add         rsi, 256
+    add         r10, 256
+    add         r11, 256
+    add         rax, 256
+    add         rdx, 4
+    dec         rcx
+    jnz         .Lq4t4_group
+    vextractf128 xmm4, ymm7, 1
+    vaddps      xmm7, xmm7, xmm4
+    vhaddps     xmm7, xmm7, xmm7
+    vhaddps     xmm7, xmm7, xmm7
+    vaddss      xmm0, xmm7, dword ptr [rsp]
+    vextractf128 xmm4, ymm8, 1
+    vaddps      xmm8, xmm8, xmm4
+    vhaddps     xmm8, xmm8, xmm8
+    vhaddps     xmm8, xmm8, xmm8
+    vaddss      xmm1, xmm8, dword ptr [rsp + 4]
+    vextractf128 xmm4, ymm9, 1
+    vaddps      xmm9, xmm9, xmm4
+    vhaddps     xmm9, xmm9, xmm9
+    vhaddps     xmm9, xmm9, xmm9
+    vaddss      xmm2, xmm9, dword ptr [rsp + 8]
+    vextractf128 xmm4, ymm10, 1
+    vaddps      xmm10, xmm10, xmm4
+    vhaddps     xmm10, xmm10, xmm10
+    vhaddps     xmm10, xmm10, xmm10
+    vaddss      xmm3, xmm10, dword ptr [rsp + 12]
+    add         rsp, 16
+    ret
+
+.macro Q4DEQ8 boff, doff
+    vpmovzxbd   ymm4, qword ptr [rsi + \boff]
+    vpand       ymm5, ymm4, ymm15
+    vpsrld      ymm6, ymm4, 4
+    vcvtdq2ps   ymm5, ymm5
+    vcvtdq2ps   ymm6, ymm6
+    vfmadd213ps ymm5, ymm2, ymm3
+    vfmadd213ps ymm6, ymm2, ymm3
+    vunpcklps   ymm7, ymm5, ymm6
+    vunpckhps   ymm8, ymm5, ymm6
+    vperm2f128  ymm9, ymm7, ymm8, 0x20
+    vperm2f128  ymm10, ymm7, ymm8, 0x31
+    vmovups     [rdi + \doff], ymm9
+    vmovups     [rdi + \doff + 32], ymm10
+.endm
+
+# dequant_q4_row(rsi=blocks, rdi=dst, rcx=groups): natural-order floats (8-wide YMM FMA).
+dequant_q4_row:
+    vmovdqa     ymm15, [rip + q4_mask15]
+.Ldq_group:
+    vmovd       xmm1, dword ptr [rsi]
+    vcvtph2ps   xmm1, xmm1
+    vbroadcastss ymm2, xmm1
+    vpermilps   xmm3, xmm1, 1
+    vbroadcastss ymm3, xmm3
+    Q4DEQ8 4,  0
+    Q4DEQ8 12, 64
+    Q4DEQ8 20, 128
+    Q4DEQ8 28, 192
     add         rsi, 36
     add         rdi, 256
     dec         rcx
@@ -2986,6 +3264,53 @@ head_range_compute:
     call dot
     jmp .Lhrc_soft
 .Lhrc_q4:
+    lea rax, [rbx+1]
+    cmp rax, r15
+    jae .Lhrc_q4_single
+    mov rdi, r12
+    lea r8, [r12+3024]
+    lea rsi, [rip+xperm]
+    lea rdx, [rip+gsums]
+    mov ecx, 84
+    call dot_q4_row2
+    vmovss [rsp], xmm0
+    vmovss [rsp+4], xmm1
+    # Softcap row 0
+    fld dword ptr [rsp]
+    fdiv qword ptr [rip+k_cap]
+    fadd st(0), st(0)
+    call x87_exp
+    fld1
+    faddp
+    fld qword ptr [rip+k_two]
+    fdiv st(0), st(1)
+    fstp st(1)
+    fld1
+    fsub st(0), st(1)
+    fstp st(1)
+    fmul qword ptr [rip+k_cap]
+    lea rax, [rip+logits]
+    fstp dword ptr [rax+rbx*4]
+    # Softcap row 1
+    fld dword ptr [rsp+4]
+    fdiv qword ptr [rip+k_cap]
+    fadd st(0), st(0)
+    call x87_exp
+    fld1
+    faddp
+    fld qword ptr [rip+k_two]
+    fdiv st(0), st(1)
+    fstp st(1)
+    fld1
+    fsub st(0), st(1)
+    fstp st(1)
+    fmul qword ptr [rip+k_cap]
+    lea rax, [rip+logits]
+    fstp dword ptr [rax+rbx*4+4]
+    add r12, 6048
+    add rbx, 2
+    jmp .Lhrc_loop
+.Lhrc_q4_single:
     mov rdi, r12
     lea rsi, [rip+xperm]
     lea rdx, [rip+gsums]
@@ -3083,10 +3408,70 @@ matmul_worker_slice:
     lea r12, [r12+r15*2]
     jmp .Lmws_row_done
 .Lmws_row_q4:
+    # Fast 2-row tiled path when ntok == 1 and >= 2 rows remain
+    cmp qword ptr [rip+ntok], 1
+    jne .Lmws_row_q4_mtok
+    lea rax, [rbx+1]
+    cmp rax, [rsp+8]
+    jae .Lmws_row_q4_mtok
+    mov rax, r15
+    shr rax, 6
+    imul rax, 36
+    mov rdi, r12
+    lea r8, [r12+rax]
+    lea rsi, [rip+xperm]
+    lea rdx, [rip+gsums]
+    mov rcx, r15
+    shr rcx, 6
+    push rax
+    call dot_q4_row2
+    pop rax
+    vmovss [r14+rbx*4], xmm0
+    vmovss [r14+rbx*4+4], xmm1
+    lea r12, [r12+rax*2]
+    add rbx, 2
+    jmp .Lmws_row
+.Lmws_row_q4_mtok:
     xor r9d, r9d
     lea r10, [rip+xperm]
     lea r11, [r14+rbx*4]
+.Lmws_tok_q4_4:
+    lea rax, [r9+4]
+    cmp rax, [rip+ntok]
+    ja .Lmws_tok_q4
+    push r9
+    push r10
+    push r11
+    mov rdi, r12
+    mov rsi, r10
+    mov rax, r15
+    shr rax, 6
+    mov rcx, rax                    # groups
+    imul rax, r9
+    lea rdx, [rip+gsums]
+    lea rdx, [rdx+rax*4]
+    lea r8, [r15*4]                 # x_stride_bytes = in * 4
+    lea r9, [rcx*4]                 # g_stride_bytes = groups * 4
+    call dot_q4_row_4tok
+    pop r11
+    pop r10
+    pop r9
+    vmovss [r11], xmm0
+    lea rax, [r11+rbp*4]
+    vmovss [rax], xmm1
+    lea rax, [rax+rbp*4]
+    vmovss [rax], xmm2
+    lea rax, [rax+rbp*4]
+    vmovss [rax], xmm3
+    lea rax, [r15*4]
+    lea r10, [r10+rax*4]
+    lea rax, [rbp*4]
+    lea r11, [r11+rax*4]
+    add r9, 4
+    jmp .Lmws_tok_q4_4
 .Lmws_tok_q4:
+    cmp r9, [rip+ntok]
+    jae .Lmws_tok_q4_done
     mov rdi, r12
     mov rsi, r10
     mov rax, r15
@@ -3101,8 +3486,8 @@ matmul_worker_slice:
     lea r10, [r10+r15*4]
     lea r11, [r11+rbp*4]
     inc r9
-    cmp r9, [rip+ntok]
-    jb .Lmws_tok_q4
+    jmp .Lmws_tok_q4
+.Lmws_tok_q4_done:
     mov rax, r15
     shr rax, 6
     imul rax, 36
@@ -3174,10 +3559,71 @@ matmul:
     lea r12, [r12+r15*2]
     jmp .Lmm_row_done
 .Lmm_row_q4:
+    cmp qword ptr [rip+ntok], 1
+    jne .Lmm_row_q4_mtok
+    lea rax, [rbx+1]
+    cmp rax, rbp
+    jae .Lmm_row_q4_mtok
+    mov rax, r15
+    shr rax, 6
+    imul rax, 36
+    mov rdi, r12
+    lea r8, [r12+rax]
+    lea rsi, [rip+xperm]
+    lea rdx, [rip+gsums]
+    mov rcx, r15
+    shr rcx, 6
+    push rax
+    call dot_q4_row2
+    pop rax
+    vmovss [r14+rbx*4], xmm0
+    vmovss [r14+rbx*4+4], xmm1
+    lea r12, [r12+rax*2]
+    add rbx, 2
+    cmp rbx, rbp
+    jb .Lmm_row
+    jmp .Lmm_epilogue
+.Lmm_row_q4_mtok:
     xor r9d, r9d
     lea r10, [rip+xperm]
     lea r11, [r14+rbx*4]
+.Lmm_tok_q4_4:
+    lea rax, [r9+4]
+    cmp rax, [rip+ntok]
+    ja .Lmm_tok_q4
+    push r9
+    push r10
+    push r11
+    mov rdi, r12
+    mov rsi, r10
+    mov rax, r15
+    shr rax, 6
+    mov rcx, rax
+    imul rax, r9
+    lea rdx, [rip+gsums]
+    lea rdx, [rdx+rax*4]
+    lea r8, [r15*4]
+    lea r9, [rcx*4]
+    call dot_q4_row_4tok
+    pop r11
+    pop r10
+    pop r9
+    vmovss [r11], xmm0
+    lea rax, [r11+rbp*4]
+    vmovss [rax], xmm1
+    lea rax, [rax+rbp*4]
+    vmovss [rax], xmm2
+    lea rax, [rax+rbp*4]
+    vmovss [rax], xmm3
+    lea rax, [r15*4]
+    lea r10, [r10+rax*4]
+    lea rax, [rbp*4]
+    lea r11, [r11+rax*4]
+    add r9, 4
+    jmp .Lmm_tok_q4_4
 .Lmm_tok_q4:
+    cmp r9, [rip+ntok]
+    jae .Lmm_tok_q4_done
     mov rdi, r12
     mov rsi, r10
     mov rax, r15
@@ -3192,8 +3638,8 @@ matmul:
     lea r10, [r10+r15*4]
     lea r11, [r11+rbp*4]
     inc r9
-    cmp r9, [rip+ntok]
-    jb .Lmm_tok_q4
+    jmp .Lmm_tok_q4
+.Lmm_tok_q4_done:
     mov rax, r15
     shr rax, 6
     imul rax, 36
@@ -3202,6 +3648,7 @@ matmul:
     inc rbx
     cmp rbx, rbp
     jb .Lmm_row
+.Lmm_epilogue:
     pop r15
     pop r14
     pop r13
