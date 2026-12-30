@@ -344,4 +344,22 @@ expect_rc 64 "keep-mb-alpha" "$BIN" --q4 "$TMP/x.g4q" --keep-mb abc --tokens 2
 expect_rc 64 "keep-mb-too-big" "$BIN" --q4 "$TMP/x.g4q" --keep-mb 65537 --tokens 2
 expect_rc 64 "keep-mb-missing" "$BIN" --q4 "$TMP/x.g4q" --tokens 2 --keep-mb
 
-printf 'CLI_LOADER_CHECKS=PASS cases=81 q4=PASS kvcache=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"
+# 18. Pure-assembly tokenizer (--prompt / --chat / --no-think / --system / --encode-only / --repl) CLI gates
+expect_rc 64 "prompt-no-vocab" "$BIN" --q4 "$TMP/x.g4q" --prompt "hello"
+expect_rc 64 "prompt-conflict-tokens" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --prompt "hello" --tokens 2
+expect_rc 64 "encode-only-no-prompt" "$BIN" --vocab "$TMP/tok.g4v" --encode-only
+expect_rc 64 "encode-only-no-vocab" "$BIN" --prompt "hello" --encode-only
+expect_rc 64 "system-no-chat" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --prompt "hi" --system "sys"
+expect_rc 64 "nothink-no-chat" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --prompt "hi" --no-think
+expect_rc 64 "repl-no-vocab" "$BIN" --q4 "$TMP/x.g4q" --repl
+expect_rc 64 "repl-with-prompt" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --repl --prompt "hi"
+expect_rc 64 "repl-with-nokv" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --repl --no-kv-cache
+expect_rc 64 "repl-partial-layers" "$BIN" --q4 "$TMP/x.g4q" --vocab "$TMP/tok.g4v" --repl --layers 1
+expect_rc 65 "prompt-empty" "$BIN" --vocab "$TMP/tok.g4v" --prompt "" --encode-only
+enc_out="$("$BIN" --vocab "$TMP/tok.g4v" --prompt " alpha" --encode-only)"
+if [ "$enc_out" != "encoded_tokens=2 ids=2,16" ]; then
+    printf 'FAIL asm encode-only small vocab: got=[%s]\n' "$enc_out" >&2
+    exit 1
+fi
+
+printf 'CLI_LOADER_CHECKS=PASS cases=93 q4=PASS kvcache=PASS asm_tok=PASS repl_cli=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=%s stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=%s bench_rss_kb=%s ldd=not_a_dynamic_executable\n' "$auto_t" "$cold_us" "$rss_kb"

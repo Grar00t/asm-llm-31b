@@ -13,15 +13,17 @@ ldd build/g4-run
 ```
 
 Observed output:
-- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=36089832233a08ee295992eee3bbe9cc772fb55827e9433b94ed37204d7bfd0c bytes=53400 ldd=not_a_dynamic_executable`
+- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=b88d403a9ff9bf793c479d5b53180044a6e8343f764790aa9188df46dc9eb4dd bytes=60112 ldd=not_a_dynamic_executable`
 - `file build/g4-run`: `ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped`
 - `ldd build/g4-run`: `not a dynamic executable`
-- Unit & CLI gates inside `make verify`:
+- Unit, CLI, Layer-5 fp64, and E2E pure-assembly gates inside `make verify`:
   - `BF16_EXHAUSTIVE_65536=PASS flushed=256 preserved=65280 neg_zero=0x00000000 min_sub=0x00000000 min_norm=0x00800000`
   - `X87_POW2_THETA_1E6=PASS hd512_j0=1 hd512_j63=0.0333762467 max_rel=5.474e-08`
-  - `CLI_LOADER_CHECKS=PASS cases=81 q4=PASS kvcache=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=12 stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS ldd=not_a_dynamic_executable`
+  - `CLI_LOADER_CHECKS=PASS cases=93 q4=PASS kvcache=PASS asm_tok=PASS repl_cli=PASS temp0=deterministic temp1_seed42=reproducible topk=PASS lowmem=PASS threads=PASS threads_auto=12 stopid=PASS vocab_utf8=PASS encode_pipe=PASS info_cpuid=PASS cold_start_us=58 bench_rss_kb=808 ldd=not_a_dynamic_executable`
+  - `LAYER5_FULL_ATTN_FP64=PASS tokens=4 hd=512 gqa=8:1 k_eq_v=1 rope_theta=1e6 g4_layer_full(cos=1.000000000000,rmse=7.384e-07,rmse_over_rms=4.244e-07,max_abs=3.296e-06) g4_run_l5(cos=1.000000000000,rmse=7.682e-07,rmse_over_rms=4.416e-07,max_abs=3.724e-06,mt_bit_exact=PASS,vs_layer_full_max=1.907e-06)`
+  - `E2E_ASM_PIPELINE=PASS asm_tokenizer=roundtrip_exact long_prompt_tokens=99 kv_parity=bit_exact(toks=[101, 101]) chunked_prefill_mt_parity=bit_exact(toks=[101, 101]) repl_turns=3 net_syscalls=0`
 - Static ELF sizes:
-  - `build/g4-run`: `53,192` bytes (`13,260` bytes `.text`)
+  - `build/g4-run`: `60,112` bytes (`17,916` bytes `.text`)
   - `g4_layer0/g4_layer0`: `12,432` bytes
   - `g4_layer_full/g4_layer_full`: `12,872` bytes
   - `g4_forward/g4_forward`: `22,152` bytes
