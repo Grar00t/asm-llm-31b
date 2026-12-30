@@ -87,3 +87,9 @@ Total: `168` syscalls, `0` network syscalls, `0` dynamic library loads.
 - **Runtime scope:** `build/g4-run` is a zero-libc, statically linked x86-64 **Linux** userspace ELF using raw Linux syscalls (`open`, `fstat`, `mmap`, `madvise`, `clone`, `futex`, `read`, `write`, `clock_gettime`, `getrusage`, `sched_getaffinity`, `exit_group`). It is not a bare-metal OS kernel and depends on the Linux kernel, CPU, and storage hardware.
 - **Weight license boundary:** Executing raw BF16 safetensors or locally quantized G4Q1 bytes without a third-party runtime wrapper changes the software audit surface only. It does **not** alter, waive, or remove the upstream Gemma model weight license terms; users must comply with the upstream license applicable to the weights they supply.
 - **Key & storage boundary:** `build/g4-run` performs no network I/O, no logging, and no telemetry; prompt and output data stay in process memory and stdio. Host OS page cache, swap, and disk security remain the responsibility of the machine operator.
+
+### Live 32-token Q4 HDD receipt (`v0.2.0`, commit `15592fd`)
+- Command: `./build/g4-run --q4 /run/media/user/DATA/gemma4-31b-q4g64.g4q --vocab vocab.g4v --prompt "One bash command to list listening TCP ports?" --chat --no-think --threads auto --keep-mb 8192 --max-tokens 32 --temp 0 --trace-tokens --bench --quiet`
+- Output prefix: `The most modern and standard command to do this is **`ss`**:` + fenced `ss -tln` + `### Explanation of the flags:`
+- Telemetry: `BENCH binary_bytes=60112 mmap_bytes=17269264384 peak_rss_kb=9469912 cold_start_us=212705 threads=12 elapsed_ms=1943403 tok_per_sec=0.01`
+- Derived metrics: mean `60.73 s/tok` (`0.0165 tok/s`; `tok_per_sec` truncates to 2 decimals), `peak_rss≈9.03 GiB`, `mmap≈16.08 GiB`, warm tail tokens `29–32` at `48.48–48.66 s/tok` (periodic ~105 s spikes observed at tokens `16–17` and `27`).
