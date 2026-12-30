@@ -61,7 +61,7 @@ Example `./build/g4-run --info` output:
 =================================================================
   gemma4-asm :: g4-run (x86-64 static ELF, zero libc / .so)
 =================================================================
-  elf_bytes : 53192
+  elf_bytes : 53400
   isa       : x86-64 AVX2 + FMA + F16C + x87 (raw Linux syscalls)
   detected  : avx2=1 fma=1 f16c=1 os_ymm=1
   layers    : 60 (50 sliding hd=256/16kv + 10 full hd=512/4kv)
@@ -107,7 +107,7 @@ python3 tools/build_vocab.py --encode /path/to/tokenizer.json --bos "عاصمة 
 ```
 
 - Output: ` الرياض. هل لديك` (greedy 60-layer decode across the `17.3 GB` Q4 file)
-- Telemetry (`4` tokens): `mmap_bytes=17269264384`, **`peak_rss_kb=1073036` (`1.02 GB` RAM)**, `threads=12`, `elapsed_ms=425901` from a SATA HDD (`~162 MB/s` sustained, disk-bound; 4 passes x 17.3 GB).
+- Telemetry (`4` tokens): `mmap_bytes=17269264384`, **`peak_rss_kb=1083196` (`1.03 GB` RAM)**, `threads=12`, `elapsed_ms=404994` from a SATA HDD (`~162 MB/s` sustained, disk-bound; 4 passes x 17.3 GB).
 
 ## Full-File G4Q1 Dissection (`tools/g4_dissect.py`)
 

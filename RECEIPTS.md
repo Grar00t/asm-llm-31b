@@ -13,7 +13,7 @@ ldd build/g4-run
 ```
 
 Observed output:
-- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=eb9f73d9f8c29d55b54db860427f65683a9c2d117147f0d146ee51a265f96129 bytes=53192 ldd=not_a_dynamic_executable`
+- `make verify`: `REPRODUCIBLE_ELF=PASS sha256=36089832233a08ee295992eee3bbe9cc772fb55827e9433b94ed37204d7bfd0c bytes=53400 ldd=not_a_dynamic_executable`
 - `file build/g4-run`: `ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped`
 - `ldd build/g4-run`: `not a dynamic executable`
 - Unit & CLI gates inside `make verify`:
