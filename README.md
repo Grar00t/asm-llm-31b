@@ -95,7 +95,7 @@ Measured on `16 GB` RAM (`15 GiB` usable), NVMe (`12` threads, greedy 4-token Ar
 - first run, `--low-mem`: `82.406 s`
 - repeat runs, `--keep-mb 8192`: `36.171–36.254 s` (`peak_rss_kb=9382236`, safer default on this host)
 - repeat runs, `--keep-mb 10240`: `34.503–34.868 s` (`peak_rss_kb=11517156`, near 11 GiB RSS)
-- ELF: `53,192` bytes (`13,260 B` `.text`), reproducible (`make verify`), with 60-layer `sys_mmap` KV-cache enabled by default (`--no-kv-cache` opt-out; warm 60-layer 4-token A/B: `38.883 s` with KV-cache vs `42.478 s` with `--no-kv-cache`, bit-exact output tokens, `+12.9 MiB` RSS)
+- ELF at measurement time: `53,192` bytes (`13,260 B` `.text`); current build is `60,112` bytes (`17,916 B` `.text`), reproducible (`make verify`). Measurements above and the A/B below used the earlier build, with 60-layer `sys_mmap` KV-cache enabled by default (`--no-kv-cache` opt-out; warm 60-layer 4-token A/B: `38.883 s` with KV-cache vs `42.478 s` with `--no-kv-cache`, bit-exact output tokens, `+12.9 MiB` RSS)
 
 ## Live 60-Layer Arabic Receipt, Q4 (SATA HDD, 16 GB RAM / 15 GiB Usable)
 
